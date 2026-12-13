@@ -6,3 +6,14 @@ Wire contract: [docs/protocol.md](docs/protocol.md). License: Unlicense.
 
     cargo test --workspace --locked -- --nocapture
     cargo run --bin alboxctl -- --help
+
+## Board check
+
+Cross-build for aarch64 musl (host only), then run the static test
+executables on the board. `ALBOXCTL_BIN` points the alboxctl tests at the
+target binary instead of the compile-time host path.
+
+    cargo zigbuild --locked --release --target aarch64-unknown-linux-musl --bins
+    cargo zigbuild --locked --target aarch64-unknown-linux-musl --tests
+    # on the board, per test exe:
+    ALBOXCTL_BIN=/tmp/albox-ipc-board/alboxctl ./<exe> --nocapture --test-threads=1

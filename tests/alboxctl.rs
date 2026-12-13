@@ -4,7 +4,7 @@ use std::process::Command;
 use std::time::Duration;
 
 fn ctl() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_alboxctl"))
+    Command::new(std::env::var_os("ALBOXCTL_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_alboxctl").into()))
 }
 
 fn sock(name: &str) -> std::path::PathBuf {
