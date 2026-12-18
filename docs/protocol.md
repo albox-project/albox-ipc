@@ -56,3 +56,45 @@ Prints the reply message JSON on stdout (exit 0). An `error` reply prints on std
 exit 1. Connection/protocol/usage errors: message on stderr, exit 2. `--watch` then
 prints events until the peer closes or `--timeout` passes with none. It uses only the
 caller's own identity, never starts a daemon.
+
+## v1.1: broker
+
+The optional envelope fields `to` and `from` enable identity-addressed messages;
+when absent they are omitted on the wire, preserving v1.0 serialization. The
+broker socket is `/run/albox/ipc-broker.sock`. A new peer must first send a
+`hello` request to `com.albox.system.ipc-broker` with payload `{"id":"..."}`.
+The broker verifies `root` using SO_PEERCRED or a daemon using its trusted identity
+file and `/proc` executable identity. App identities are refused until app
+verification is implemented. On success it replies with the bound id.
+
+Requests are addressed with `to`; the broker stamps `from`, replaces request ids,
+and maps replies back to the caller's id. An unavailable target fails immediately.
+The broker has no broadcast, subscriptions, persistence, policy or fd passing.
+It permits 64 connections, 16 simultaneous unbound peers, and 64 pending requests
+per caller. Requests remain limited to 4 KiB and received replies/events to 64 KiB.
+Frames with descriptors are refused. Identity files must be regular, owned by the
+configured trusted owner and not group/other writable. This is an identity gate,
+not authorization; the broker does not decide which bound service may call another.
+The unauthenticated pre-hello connection flood is bounded by the connection limits.
+
+Broker errors are `identity_refused`, `id_in_use`, `bad_envelope`,
+`target_unavailable`, `fd_not_allowed`, `too_large`, `too_many_pending`, and
+`unknown_op`. Pre-hello peers are limited to 16 (64 total); each caller may hold
+64 pending requests. A local client can still consume those unbound slots briefly,
+so a hello flood can delay new peers by a timeout window; application isolation is
+handled separately (T826).
+
+**Trust.** A daemon hello checks its uid, executable path, and process starttime
+at bind time only. A same-uid process can pass a connected descriptor to a child
+that subsequently execs, so executable verification is not stronger than the uid
+boundary. The broker supplies identity routing, not per-service authorization.
+
+A broker closes connections on EOF and during process exit. It accepts idle peers;
+a frame that has started must complete within the two-second frame deadline.
+
+
+The bus client treats a full inbound queue or terminal stream/protocol error as
+closed: it clears queued messages, closes the stream, and returns `Closed` on
+subsequent calls. Deliberately dropped frames are recorded in a bounded 64-entry
+broker ring; stderr reports at most eight drops per connection followed by one
+suppression notice, and drop lines include only the bound id and message id.

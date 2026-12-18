@@ -36,6 +36,11 @@ pub enum Error {
         marked: bool,
         attached: bool,
     },
+    /// A remote broker error.
+    Remote {
+        code: String,
+        message: String,
+    },
     /// Socket path does not fit sockaddr_un.
     PathTooLong,
 }
@@ -60,6 +65,7 @@ impl fmt::Display for Error {
             Error::FdMismatch { marked, attached } => {
                 write!(f, "fd marker {marked} but fd attached {attached}")
             }
+            Error::Remote { code, message } => write!(f, "remote error {code}: {message}"),
             Error::PathTooLong => write!(f, "socket path too long"),
         }
     }

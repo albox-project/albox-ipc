@@ -8,7 +8,7 @@ pub struct Version {
     pub minor: u16,
 }
 
-pub const VERSION: Version = Version { major: 1, minor: 0 };
+pub const VERSION: Version = Version { major: 1, minor: 1 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,6 +30,12 @@ pub struct Message {
     /// True when exactly one fd travels with this frame.
     #[serde(default)]
     pub fd: bool,
+    /// Broker destination identity (v1.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Broker-stamped sender identity (v1.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -43,8 +49,14 @@ impl Message {
             op: op.into(),
             payload,
             fd: false,
+            to: None,
+            from: None,
             extra: Map::new(),
         }
+    }
+    pub fn with_to(mut self, to: impl Into<String>) -> Self {
+        self.to = Some(to.into());
+        self
     }
 }
 

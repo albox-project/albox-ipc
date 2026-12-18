@@ -2,6 +2,8 @@
 //! stream sockets, with kernel peer identity (SO_PEERCRED) and one optional
 //! fd per frame (SCM_RIGHTS). Synchronous; no async runtime. See docs/protocol.md.
 
+pub mod broker;
+mod bus;
 mod client;
 mod error;
 mod fd;
@@ -11,6 +13,7 @@ mod peer;
 mod server;
 mod subscription;
 
+pub use bus::BusClient;
 pub use client::Client;
 pub use error::{Error, Result};
 pub use frame::{

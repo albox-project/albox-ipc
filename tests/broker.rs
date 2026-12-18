@@ -1,0 +1,893 @@
+use albox_ipc::broker::{verify_daemon, Broker, BrokerConfig, Identity, ProcView, BROKER_ID};
+use albox_ipc::{send_message, BusClient, Deadline, Error, Kind, Message, MAX_REQUEST_LEN};
+use serde_json::json;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+fn base(tag: &str) -> (PathBuf, PathBuf) {
+    let n = format!("{}-{}", std::process::id(), tag);
+    (
+        std::env::temp_dir().join(format!("albox-{n}.sock")),
+        std::env::temp_dir().join(format!("albox-ident-{n}")),
+    )
+}
+fn broker(tag: &str) -> (Broker, PathBuf, PathBuf) {
+    let (s, d) = base(tag);
+    let _ = fs::remove_file(&s);
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let mut c = BrokerConfig::new(&s, &d);
+    c.root_uid = unsafe { libc::getuid() };
+    c.trusted_owner = c.root_uid;
+    let exe = std::env::current_exe().unwrap();
+    identity_file(&d, "com.albox.system.test", &exe, c.root_uid);
+    identity_file(&d, "com.albox.system.caller", &exe, c.root_uid);
+    identity_file(&d, "com.albox.system.worker", &exe, c.root_uid);
+    identity_file(&d, "com.albox.system.other", &exe, c.root_uid);
+    (Broker::start(c).unwrap(), s, d)
+}
+fn identity_file(d: &std::path::Path, id: &str, exe: &std::path::Path, uid: u32) {
+    let p = d.join(format!("{id}.toml"));
+    fs::write(
+        &p,
+        format!("id = \"{id}\"\nexe = \"{}\"\nuid = {uid}\n", exe.display()),
+    )
+    .unwrap();
+    fs::set_permissions(p, fs::Permissions::from_mode(0o644)).unwrap();
+}
+fn hello(s: &UnixStream, id: &str) -> Result<(), Error> {
+    let m = Message::new(Kind::Request, 1, "hello", json!({"id":id})).with_to(BROKER_ID);
+    send_message(
+        s,
+        m,
+        MAX_REQUEST_LEN,
+        None,
+        Deadline::after(Duration::from_secs(2)),
+    )
+}
+#[test]
+fn root_identity_and_rebind() {
+    let (b, s, d) = broker("hello");
+    let a = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    assert_eq!(a.id(), "root");
+    let err = match BusClient::connect(&s, "root", Duration::from_millis(500)) {
+        Err(e) => e,
+        Ok(_) => panic!("duplicate identity bound"),
+    };
+    assert!(matches!(err,Error::Remote{ref code,..} if code=="id_in_use"));
+    drop(a);
+    let a = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    drop(a);
+    b.shutdown();
+    let (s2, d2) = base("wrong-root");
+    let _ = fs::remove_file(&s2);
+    let _ = fs::remove_dir_all(&d2);
+    fs::create_dir_all(&d2).unwrap();
+    let mut cfg = BrokerConfig::new(&s2, &d2);
+    cfg.root_uid = unsafe { libc::getuid() + 1 };
+    cfg.trusted_owner = unsafe { libc::getuid() };
+    let wrong_root_broker = Broker::start(cfg).unwrap();
+    let refused = match BusClient::connect(&s2, "root", Duration::from_millis(300)) {
+        Err(e) => e,
+        Ok(_) => panic!("wrong root uid accepted"),
+    };
+    assert!(matches!(refused, Error::Remote { ref code, .. } if code == "identity_refused"));
+    wrong_root_broker.shutdown();
+    let _ = fs::remove_dir_all(d2);
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_HELLO_ROOT PASS");
+    println!("BROKER_REBIND_AFTER_EOF PASS");
+}
+#[test]
+fn identity_file_uid_and_starttime_matrix() {
+    let (s, d) = base("identity");
+    let _ = fs::remove_file(&s);
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let exe = std::env::current_exe().unwrap();
+    identity_file(&d, "com.albox.system.test", &exe, uid);
+    identity_file(&d, "com.albox.system.wronguid", &exe, uid + 1);
+    identity_file(
+        &d,
+        "com.albox.system.wrongexe",
+        PathBuf::from("/no/such/exe").as_path(),
+        uid,
+    );
+    let mut cfg = BrokerConfig::new(&s, &d);
+    cfg.root_uid = uid;
+    cfg.trusted_owner = uid;
+    let b = Broker::start(cfg).unwrap();
+    let bound = BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    drop(bound);
+    for bad_id in [
+        "com.albox.system.wronguid",
+        "com.albox.system.wrongexe",
+        "com.albox.app.nope",
+    ] {
+        let err = match BusClient::connect(&s, bad_id, Duration::from_millis(300)) {
+            Err(e) => e,
+            Ok(_) => panic!("invalid identity accepted: {bad_id}"),
+        };
+        assert!(matches!(err, Error::Remote { ref code, .. } if code == "identity_refused"));
+    }
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_IDENTITY_FILE PASS");
+    println!("BROKER_IDENTITY_UID PASS");
+}
+
+struct FakeProc {
+    n: std::sync::atomic::AtomicUsize,
+    change: bool,
+    exe_changes: bool,
+    exe: PathBuf,
+}
+impl ProcView for FakeProc {
+    fn exe(&self, _: i32) -> Option<PathBuf> {
+        if self.exe_changes {
+            self.n.store(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Some(self.exe.clone())
+    }
+    fn starttime(&self, _: i32) -> Option<u64> {
+        let n = self.n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(if (self.change || self.exe_changes) && n > 0 {
+            2
+        } else {
+            1
+        })
+    }
+}
+#[test]
+fn starttime_recheck() {
+    let entry = Identity {
+        id: "com.albox.system.test".into(),
+        exe: PathBuf::from("/x"),
+        uid: 1,
+    };
+    let cred = albox_ipc::PeerCred {
+        uid: 1,
+        gid: 1,
+        pid: 1,
+    };
+    assert!(!verify_daemon(
+        &entry,
+        cred,
+        &FakeProc {
+            n: 0.into(),
+            change: true,
+            exe_changes: false,
+            exe: PathBuf::from("/x")
+        }
+    ));
+    assert!(verify_daemon(
+        &entry,
+        cred,
+        &FakeProc {
+            n: 0.into(),
+            change: false,
+            exe_changes: false,
+            exe: PathBuf::from("/x")
+        }
+    ));
+    assert!(!verify_daemon(
+        &entry,
+        cred,
+        &FakeProc {
+            n: 0.into(),
+            change: false,
+            exe_changes: true,
+            exe: PathBuf::from("/x")
+        }
+    ));
+    println!("BROKER_STARTTIME_RECHECK PASS");
+}
+#[test]
+fn hello_retry_and_prehello_deadline() {
+    let (s, d) = base("retry");
+    let _ = fs::remove_file(&s);
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    identity_file(&d, "com.albox.system.test", &exe, unsafe { libc::getuid() });
+    let path = s.clone();
+    let dir = d.clone();
+    let h = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        let mut c = BrokerConfig::new(path, dir);
+        c.root_uid = unsafe { libc::getuid() };
+        c.trusted_owner = c.root_uid;
+        Broker::start(c).unwrap()
+    });
+    let a = BusClient::connect(&s, "root", Duration::from_secs(3)).unwrap();
+    drop(a);
+    let invalid_start = Instant::now();
+    let invalid = BusClient::connect(&s, "com.albox.system.never", Duration::from_secs(3));
+    assert!(matches!(invalid, Err(Error::Remote { ref code, .. }) if code == "identity_refused"));
+    assert!(
+        (Duration::from_millis(2800)..=Duration::from_secs(4)).contains(&invalid_start.elapsed())
+    );
+    let b = h.join().unwrap();
+    b.shutdown();
+    let (b, s, d) = broker("hello-deadline");
+    let silent = UnixStream::connect(&s).unwrap();
+    let now = Instant::now();
+    let mut x = silent;
+    x.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    use std::io::Read;
+    let mut byte = [0];
+    let _ = x.read(&mut byte);
+    assert!(now.elapsed() >= Duration::from_millis(1800));
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_HELLO_RETRY PASS");
+    println!("BROKER_LIMITS PASS");
+}
+#[test]
+fn routed_error_event_idle_shutdown() {
+    let (b, s, d) = broker("route");
+    let mut a = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let mut target =
+        BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let h = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        let r = target.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(r.from.as_deref(), Some("root"));
+        target.reply(&r, json!({"ok":true})).unwrap();
+        let event = target.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(event.kind, Kind::Event);
+        assert_eq!(event.from.as_deref(), Some("root"));
+    });
+    let r = a
+        .request(
+            "com.albox.system.test",
+            "ping",
+            json!(null),
+            Duration::from_secs(7),
+        )
+        .unwrap();
+    assert_eq!(r.payload, json!({"ok":true}));
+    assert_eq!(r.from.as_deref(), Some("com.albox.system.test"));
+    a.send_event("com.albox.system.test", "notice", json!({"x":1}))
+        .unwrap();
+    h.join().unwrap();
+    let e = a
+        .request("nobody", "missing", json!(null), Duration::from_secs(1))
+        .unwrap_err();
+    assert!(matches!(e,Error::Remote{ref code,..} if code=="target_unavailable"));
+    drop(a);
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_ROUTE_STAMP PASS");
+}
+#[test]
+fn no_fd_and_socket_path_cases() {
+    let (b, s, d) = broker("fd");
+    let raw = UnixStream::connect(&s).unwrap();
+    hello(&raw, "root").unwrap();
+    let greeting = albox_ipc::recv_message(
+        &raw,
+        albox_ipc::MAX_REPLY_LEN,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    assert_eq!(greeting.message.kind, Kind::Reply);
+    let (read_end, write_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut fdmsg =
+        Message::new(Kind::Request, 2, "fdtest", json!({})).with_to("com.albox.system.test");
+    fdmsg.fd = true;
+    send_message(
+        &raw,
+        fdmsg,
+        MAX_REQUEST_LEN,
+        Some(write_end.as_fd()),
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    let refusal = albox_ipc::recv_message(
+        &raw,
+        albox_ipc::MAX_REPLY_LEN,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    assert_eq!(refusal.message.payload["code"], "fd_not_allowed");
+    let mut target =
+        BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let responder = std::thread::spawn(move || {
+        let req = target.recv(Duration::from_secs(1)).unwrap();
+        target.reply(&req, json!("still-open")).unwrap();
+    });
+    let routed =
+        Message::new(Kind::Request, 3, "after-fd", json!(null)).with_to("com.albox.system.test");
+    send_message(
+        &raw,
+        routed,
+        MAX_REQUEST_LEN,
+        None,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    let routed_reply = albox_ipc::recv_message(
+        &raw,
+        albox_ipc::MAX_REPLY_LEN,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    assert_eq!(routed_reply.message.payload, json!("still-open"));
+    responder.join().unwrap();
+    let mut stray_reply = Message::new(Kind::Reply, 77, "stray", json!(null));
+    stray_reply.fd = true;
+    send_message(
+        &raw,
+        stray_reply,
+        albox_ipc::MAX_REPLY_LEN,
+        Some(write_end.as_fd()),
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    for _ in 0..30 {
+        if b.drop_notes().iter().any(|n| n.contains("non_request_fd")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(b
+        .drop_notes()
+        .iter()
+        .any(|n| n.contains("drop non_request_fd from=root id=77")));
+    drop(write_end);
+    let mut byte = [0];
+    use std::io::Read;
+    assert_eq!((&read_end).read(&mut byte).unwrap(), 0);
+    let path = base("stale").0;
+    let _ = fs::remove_file(&path);
+    let l = UnixListener::bind(&path).unwrap();
+    drop(l);
+    albox_ipc::broker::prepare_socket_path(&path).unwrap();
+    assert!(!path.exists());
+    assert!(albox_ipc::broker::prepare_socket_path(&s).is_err());
+    let regular = base("regular").0;
+    fs::write(&regular, b"file").unwrap();
+    assert!(albox_ipc::broker::prepare_socket_path(&regular).is_err());
+    let _ = fs::remove_file(regular);
+    drop(raw);
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_NO_FD PASS");
+}
+#[test]
+fn slow_peer_other_route_survives() {
+    let (b, s, d) = broker("slow");
+    let mut flood =
+        BusClient::connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
+    let mut slow = BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let start = Instant::now();
+    for _ in 0..100 {
+        if flood
+            .send_event("com.albox.system.test", "flood", json!("x".repeat(60_000)))
+            .is_err()
+        {
+            break;
+        }
+    }
+    let mut worker =
+        BusClient::connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let mut other =
+        BusClient::connect(&s, "com.albox.system.other", Duration::from_secs(1)).unwrap();
+    let answer = std::thread::spawn(move || {
+        let req = other.recv(Duration::from_secs(1)).unwrap();
+        other.reply(&req, json!("ok")).unwrap();
+    });
+    let result = worker
+        .request(
+            "com.albox.system.other",
+            "quick",
+            json!(null),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+    assert_eq!(result.payload, json!("ok"));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    answer.join().unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    let mut closed = false;
+    while Instant::now() < end {
+        match slow.recv(Duration::from_millis(150)) {
+            Err(Error::Closed) => {
+                closed = true;
+                break;
+            }
+            Err(Error::Timeout) => {}
+            Ok(_) => {}
+            Err(_) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        closed,
+        "non-reading target was not closed within the deadline"
+    );
+    drop(flood);
+    drop(slow);
+    drop(worker);
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_SLOW_PEER PASS");
+}
+
+#[test]
+fn identity_files_refuse_bad_mode_stem_symlink() {
+    let d = base("files").1;
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let good = d.join("com.albox.system.good.toml");
+    identity_file(&d, "com.albox.system.good", &exe, unsafe { libc::getuid() });
+    let bad = d.join("com.albox.system.mode.toml");
+    identity_file(&d, "com.albox.system.mode", &exe, unsafe { libc::getuid() });
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o666)).unwrap();
+    fs::write(
+        d.join("wrong-stem.toml"),
+        format!(
+            "id = \"com.albox.system.stem\"\nexe = \"{}\"\nuid = {}\n",
+            exe.display(),
+            unsafe { libc::getuid() }
+        ),
+    )
+    .unwrap();
+    let link = d.join("com.albox.system.link.toml");
+    std::os::unix::fs::symlink(&good, &link).unwrap();
+    let ids = albox_ipc::broker::load_identities(&d, unsafe { libc::getuid() });
+    assert!(ids.contains_key("com.albox.system.good"));
+    assert!(!ids.contains_key("com.albox.system.mode"));
+    assert!(!ids.contains_key("com.albox.system.stem"));
+    assert!(!ids.contains_key("com.albox.system.link"));
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_IDENTITY_FILE PASS");
+}
+#[test]
+fn pending_limit_and_unbound_cap() {
+    let (b, s, d) = broker("pending");
+    let caller = UnixStream::connect(&s).unwrap();
+    hello(&caller, "root").unwrap();
+    let _ = albox_ipc::recv_message(
+        &caller,
+        albox_ipc::MAX_REPLY_LEN,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    let mut target =
+        BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    for id in 1..=65 {
+        let m = Message::new(Kind::Request, id, "hold", json!({})).with_to("com.albox.system.test");
+        send_message(
+            &caller,
+            m,
+            MAX_REQUEST_LEN,
+            None,
+            Deadline::after(Duration::from_secs(1)),
+        )
+        .unwrap();
+    }
+    let got = albox_ipc::recv_message(
+        &caller,
+        albox_ipc::MAX_REPLY_LEN,
+        Deadline::after(Duration::from_secs(2)),
+    )
+    .unwrap();
+    assert_eq!(got.message.payload["code"], "too_many_pending");
+    assert_eq!(b.pending_len(), 64);
+    drop(caller);
+    for _ in 0..50 {
+        if b.pending_len() == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(b.pending_len(), 0);
+    let _ = target.recv(Duration::from_millis(30));
+    drop(target);
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_LIMITS PASS");
+}
+
+#[test]
+fn prehello_connection_cap() {
+    let (s, d) = base("prehello-cap");
+    let _ = fs::remove_file(&s);
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let mut cfg = BrokerConfig::new(&s, &d);
+    cfg.root_uid = unsafe { libc::getuid() };
+    cfg.trusted_owner = cfg.root_uid;
+    let exe = std::env::current_exe().unwrap();
+    identity_file(&d, "com.albox.system.test", &exe, cfg.root_uid);
+    let b = Broker::start(cfg).unwrap();
+    let mut root = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let mut peer = BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let mut silent = Vec::new();
+    for _ in 0..16 {
+        silent.push(UnixStream::connect(&s).unwrap());
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let mut rejected = UnixStream::connect(&s).unwrap();
+    rejected
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    use std::io::Read;
+    let mut byte = [0];
+    assert_eq!(rejected.read(&mut byte).unwrap(), 0);
+    let responder = std::thread::spawn(move || {
+        let req = peer.recv(Duration::from_secs(1)).unwrap();
+        peer.reply(&req, json!("ok")).unwrap();
+    });
+    let response = root
+        .request(
+            "com.albox.system.test",
+            "after-flood",
+            json!(null),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(response.payload, json!("ok"));
+    responder.join().unwrap();
+    drop(silent);
+    drop(root);
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_LIMITS PASS");
+}
+
+#[test]
+fn hard_connection_cap_and_slowloris_request_limit() {
+    let (s, d) = base("hard-cap");
+    let _ = fs::remove_file(&s);
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let mut cfg = BrokerConfig::new(&s, &d);
+    cfg.max_unbound = 64;
+    cfg.root_uid = unsafe { libc::getuid() };
+    cfg.trusted_owner = cfg.root_uid;
+    let b = Broker::start(cfg).unwrap();
+    let mut open = Vec::new();
+    for _ in 0..64 {
+        open.push(UnixStream::connect(&s).unwrap());
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let mut extra = UnixStream::connect(&s).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut byte = [0];
+    assert_eq!(extra.read(&mut byte).unwrap(), 0);
+    drop(open);
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+
+    let (b, s, d) = broker("slowloris");
+    let mut raw = UnixStream::connect(&s).unwrap();
+    hello(&raw, "com.albox.system.caller").unwrap();
+    let _ = albox_ipc::recv_message(
+        &raw,
+        albox_ipc::MAX_REPLY_LEN,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    raw.write_all(&[50, 0]).unwrap();
+    let mut worker =
+        BusClient::connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let mut other =
+        BusClient::connect(&s, "com.albox.system.other", Duration::from_secs(1)).unwrap();
+    let responder = std::thread::spawn(move || {
+        let request = other.recv(Duration::from_secs(1)).unwrap();
+        other.reply(&request, json!("unblocked")).unwrap();
+    });
+    let independent = worker
+        .request(
+            "com.albox.system.other",
+            "quick",
+            json!(null),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+    assert_eq!(independent.payload, json!("unblocked"));
+    responder.join().unwrap();
+    let started = Instant::now();
+    raw.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    assert_eq!(raw.read(&mut byte).unwrap(), 0);
+    assert!((Duration::from_millis(1800)..=Duration::from_secs(3)).contains(&started.elapsed()));
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_LIMITS PASS");
+}
+
+#[test]
+fn oversized_request_and_wrong_target_reply_are_rejected() {
+    let (b, s, d) = broker("spoof");
+    let mut a = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let mut target =
+        BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let mut attacker =
+        BusClient::connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
+    let (req_tx, req_rx) = std::sync::mpsc::channel();
+    let target_thread = std::thread::spawn(move || {
+        let req = target.recv(Duration::from_secs(3)).unwrap();
+        req_tx.send(req.clone()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        target.reply(&req, json!("genuine")).unwrap();
+    });
+    let req = std::thread::spawn(move || {
+        a.request(
+            "com.albox.system.test",
+            "verify",
+            json!(null),
+            Duration::from_secs(3),
+        )
+        .unwrap()
+    });
+    let forwarded = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    attacker.reply(&forwarded, json!("spoofed")).unwrap();
+    let response = req.join().unwrap();
+    assert_eq!(response.payload, json!("genuine"));
+    target_thread.join().unwrap();
+    assert!(b
+        .drop_notes()
+        .iter()
+        .any(|n| n.contains("drop reply_unmatched from=com.albox.system.caller")));
+    drop(attacker);
+
+    let mut raw = UnixStream::connect(&s).unwrap();
+    hello(&raw, "com.albox.system.caller").unwrap();
+    let _ = albox_ipc::recv_message(
+        &raw,
+        albox_ipc::MAX_REPLY_LEN,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    let large = Message::new(Kind::Request, 9, "big", json!("x".repeat(5000)))
+        .with_to("com.albox.system.test");
+    let body = albox_ipc::encode(&large).unwrap();
+    raw.write_all(&(body.len() as u32).to_le_bytes()).unwrap();
+    raw.write_all(&body).unwrap();
+    let refused = albox_ipc::recv_message(
+        &raw,
+        albox_ipc::MAX_REPLY_LEN,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    assert_eq!(refused.message.payload["code"], "too_large");
+    drop(raw);
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_ROUTE_STAMP PASS");
+    println!("BROKER_LIMITS PASS");
+}
+
+#[test]
+fn broker_exit_wakes_blocked_recv() {
+    let (b, s, d) = broker("exit-eof");
+    let mut client = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let (thread_tx, thread_rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        thread_tx.send(()).unwrap();
+        client.recv(Duration::from_secs(5))
+    });
+    thread_rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    b.shutdown();
+    assert!(matches!(waiter.join().unwrap(), Err(Error::Closed)));
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_EXIT_EOF PASS");
+}
+
+#[test]
+fn target_disconnect_fails_pending_request() {
+    let (b, s, d) = broker("target-drop");
+    let mut caller = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let mut target =
+        BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let wait = std::thread::spawn(move || {
+        let _ = target.recv(Duration::from_secs(2));
+        drop(target);
+    });
+    let err = caller
+        .request(
+            "com.albox.system.test",
+            "will-drop",
+            json!(null),
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+    assert!(matches!(err,Error::Remote{ref code,..} if code=="target_unavailable"));
+    wait.join().unwrap();
+    drop(caller);
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_ROUTE_STAMP PASS");
+}
+
+#[test]
+fn malformed_envelope_and_first_frame_are_refused() {
+    let (b, s, d) = broker("envelope");
+    let raw = UnixStream::connect(&s).unwrap();
+    hello(&raw, "root").unwrap();
+    let _ = albox_ipc::recv_message(
+        &raw,
+        albox_ipc::MAX_REPLY_LEN,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    let mut with_from =
+        Message::new(Kind::Request, 2, "bad-from", json!(null)).with_to("com.albox.system.test");
+    with_from.from = Some("spoof".into());
+    for (id, msg) in [
+        (2, with_from),
+        (3, Message::new(Kind::Request, 3, "missing-to", json!(null))),
+    ] {
+        let mut msg = msg;
+        msg.id = id;
+        send_message(
+            &raw,
+            msg,
+            MAX_REQUEST_LEN,
+            None,
+            Deadline::after(Duration::from_secs(1)),
+        )
+        .unwrap();
+        let err = albox_ipc::recv_message(
+            &raw,
+            albox_ipc::MAX_REPLY_LEN,
+            Deadline::after(Duration::from_secs(1)),
+        )
+        .unwrap();
+        assert_eq!(err.message.payload["code"], "bad_envelope");
+    }
+    let mut with_from_reply = Message::new(Kind::Reply, 91, "reply", json!(null));
+    with_from_reply.from = Some("spoof".into());
+    send_message(
+        &raw,
+        with_from_reply,
+        albox_ipc::MAX_REPLY_LEN,
+        None,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    send_message(
+        &raw,
+        Message::new(Kind::Reply, 92, "unmatched", json!(null)),
+        albox_ipc::MAX_REPLY_LEN,
+        None,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    let mut event_from = Message::new(Kind::Event, 0, "event", json!(null)).with_to("root");
+    event_from.from = Some("spoof".into());
+    send_message(
+        &raw,
+        event_from,
+        albox_ipc::MAX_REPLY_LEN,
+        None,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    send_message(
+        &raw,
+        Message::new(Kind::Event, 0, "event-no-to", json!(null)),
+        albox_ipc::MAX_REPLY_LEN,
+        None,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    send_message(
+        &raw,
+        Message::new(Kind::Event, 0, "event-gone", json!(null)).with_to("absent"),
+        albox_ipc::MAX_REPLY_LEN,
+        None,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    for _ in 0..30 {
+        if b.drop_notes().len() >= 5 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let notes = b.drop_notes();
+    for reason in [
+        "reply_with_from",
+        "reply_unmatched",
+        "event_with_from",
+        "event_without_to",
+        "event_target_gone",
+    ] {
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains(&format!("drop {reason} from=root"))),
+            "missing drop note {reason}: {notes:?}"
+        );
+    }
+    let mut invalid = UnixStream::connect(&s).unwrap();
+    let not_hello =
+        Message::new(Kind::Request, 1, "ordinary", json!({"id":"root"})).with_to(BROKER_ID);
+    send_message(
+        &invalid,
+        not_hello,
+        MAX_REQUEST_LEN,
+        None,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    invalid
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut byte = [0];
+    assert_eq!(invalid.read(&mut byte).unwrap(), 0);
+    drop(raw);
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_ROUTE_STAMP PASS");
+    println!("BROKER_LIMITS PASS");
+}
+
+#[test]
+fn bus_inbound_queue_saturation_is_terminal() {
+    let (b, s, d) = broker("queue-full");
+    let mut waiter =
+        BusClient::connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let target = BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let sender = BusClient::connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
+    let waiting = std::thread::spawn(move || {
+        let result = waiter.request(
+            "com.albox.system.test",
+            "never",
+            json!(null),
+            Duration::from_secs(5),
+        );
+        (waiter, result)
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let mut sender = sender;
+    for _ in 0..257 {
+        sender
+            .send_event("com.albox.system.worker", "fill", json!(null))
+            .unwrap();
+    }
+    let (mut waiter, result) = waiting.join().unwrap();
+    assert!(matches!(result, Err(Error::Closed)));
+    assert!(matches!(
+        waiter.recv(Duration::from_millis(100)),
+        Err(Error::Closed)
+    ));
+    assert!(matches!(
+        waiter.send_event("root", "closed", json!(null)),
+        Err(Error::Closed)
+    ));
+    assert!(matches!(
+        waiter.request("root", "closed", json!(null), Duration::from_millis(100)),
+        Err(Error::Closed)
+    ));
+    let request = Message::new(Kind::Request, 9, "closed", json!(null));
+    assert!(matches!(
+        waiter.reply(&request, json!(null)),
+        Err(Error::Closed)
+    ));
+    assert!(matches!(
+        waiter.reply_error(&request, "closed", "closed"),
+        Err(Error::Closed)
+    ));
+    drop(waiter);
+    drop(target);
+    drop(sender);
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_LIMITS PASS");
+}
