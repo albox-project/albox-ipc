@@ -1,10 +1,13 @@
+use albox_ipc::broker::{Broker, BrokerConfig};
 use albox_ipc::*;
 use serde_json::json;
 use std::process::Command;
 use std::time::Duration;
 
 fn ctl() -> Command {
-    Command::new(std::env::var_os("ALBOXCTL_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_alboxctl").into()))
+    Command::new(
+        std::env::var_os("ALBOXCTL_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_alboxctl").into()),
+    )
 }
 
 fn sock(name: &str) -> std::path::PathBuf {
@@ -18,7 +21,13 @@ fn help_lists_usage() {
     let out = ctl().arg("--help").output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("--socket") && text.contains("OP [JSON_PAYLOAD]"));
+    assert!(
+        text.contains("--socket")
+            && text.contains("--bus")
+            && text.contains("--to")
+            && text.contains("--as")
+            && text.contains("OP [JSON_PAYLOAD]")
+    );
 }
 
 #[test]
@@ -104,4 +113,161 @@ fn failures_exit_nonzero() {
     std::fs::remove_file(&path).unwrap();
     // bad usage
     assert!(!ctl().arg("ping").output().unwrap().status.success());
+}
+
+#[test]
+fn bus_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("albox-ctl-ident-{}", std::process::id()));
+    let path = sock("bus");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let exe = std::env::current_exe().unwrap();
+    let ctl_exe = std::fs::canonicalize(
+        std::env::var_os("ALBOXCTL_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_alboxctl").into()),
+    )
+    .unwrap();
+    for (id, executable) in [
+        ("com.albox.system.worker", exe),
+        ("com.albox.system.ctl", ctl_exe),
+    ] {
+        let file = dir.join(format!("{id}.toml"));
+        std::fs::write(
+            &file,
+            format!(
+                "id = \"{id}\"\nexe = \"{}\"\nuid = {uid}\n",
+                executable.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let mut config = BrokerConfig::new(&path, &dir);
+    config.root_uid = uid;
+    config.trusted_owner = uid;
+    let broker = Broker::start(config).unwrap();
+    let mut worker =
+        BusClient::connect(&path, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let thread = std::thread::spawn(move || {
+        let mut observed = Vec::new();
+        for _ in 0..3 {
+            let request = worker.recv(Duration::from_secs(5)).unwrap();
+            observed.push(request.from.clone().unwrap());
+            if request.op == "deny" {
+                worker.reply_error(&request, "denied", "deny").unwrap();
+            } else {
+                worker.reply(&request, json!({"a":1})).unwrap();
+            }
+        }
+        observed
+    });
+    let bin =
+        std::env::var_os("ALBOXCTL_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_alboxctl").into());
+    let out = ctl()
+        .args(["--bus"])
+        .arg(&path)
+        .args(["--to", "com.albox.system.worker", "ping", r#"{"a":1}"#])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let reply: Message = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply.from.as_deref(), Some("com.albox.system.worker"));
+    let out = ctl()
+        .args(["--bus"])
+        .arg(&path)
+        .args([
+            "--as",
+            "com.albox.system.ctl",
+            "--to",
+            "com.albox.system.worker",
+            "ping",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let out = ctl()
+        .args(["--bus"])
+        .arg(&path)
+        .args(["--to", "com.albox.system.worker", "deny"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("deny"));
+    let out = ctl()
+        .args(["--bus"])
+        .arg(&path)
+        .args(["--to", "com.albox.system.nobody", "ping"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("target_unavailable"));
+    assert_eq!(
+        thread.join().unwrap(),
+        vec!["root", "com.albox.system.ctl", "root"]
+    );
+    let refused = ctl()
+        .args(["--bus"])
+        .arg(&path)
+        .args([
+            "--as",
+            "com.albox.app.demo",
+            "--to",
+            "com.albox.system.worker",
+            "--timeout",
+            "1000",
+            "ping",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("identity_refused"));
+    let unreachable = ctl()
+        .args(["--bus"])
+        .arg(path.with_extension("missing"))
+        .args([
+            "--to",
+            "com.albox.system.worker",
+            "--timeout",
+            "1000",
+            "ping",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(unreachable.status.code(), Some(2), "{unreachable:?}");
+    assert_eq!(
+        ctl()
+            .args(["--bus"])
+            .arg(&path)
+            .arg("ping")
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        ctl()
+            .args(["--bus"])
+            .arg(&path)
+            .args(["--socket", "/tmp/x", "--to", "x", "ping"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        ctl()
+            .args(["--as", "x", "ping"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    drop(bin);
+    broker.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+    println!("ALBOXCTL_BUS PASS");
 }

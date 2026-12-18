@@ -51,11 +51,16 @@ subscriber detects a skipped event with `Cursor::apply`. No exactly-once guarant
 ## alboxctl
 ```
 alboxctl --socket PATH [--timeout MS] [--watch] OP [JSON_PAYLOAD]
+alboxctl --bus PATH --to ID [--as ID] [--timeout MS] [--watch] OP [JSON_PAYLOAD]
 ```
-Prints the reply message JSON on stdout (exit 0). An `error` reply prints on stderr,
-exit 1. Connection/protocol/usage errors: message on stderr, exit 2. `--watch` then
-prints events until the peer closes or `--timeout` passes with none. It uses only the
-caller's own identity, never starts a daemon.
+Direct socket mode prints reply JSON on stdout (exit 0); an error reply prints on
+stderr (exit 1); connection/protocol/usage errors exit 2. Bus mode uses `root` as
+the hello identity unless `--as` is given. It prints a successful reply JSON on
+stdout (exit 0), remote errors such as `target_unavailable` on stderr (exit 1), and
+connection/hello/protocol/usage errors on stderr (exit 2). In bus mode `--timeout`
+is both the connect/hello retry budget and request deadline (default 5000 ms).
+`--watch` prints events until the peer closes or the timeout expires. Direct
+`--socket` behavior and exit codes are unchanged.
 
 ## v1.1: broker
 
@@ -64,8 +69,18 @@ when absent they are omitted on the wire, preserving v1.0 serialization. The
 broker socket is `/run/albox/ipc-broker.sock`. A new peer must first send a
 `hello` request to `com.albox.system.ipc-broker` with payload `{"id":"..."}`.
 The broker verifies `root` using SO_PEERCRED or a daemon using its trusted identity
-file and `/proc` executable identity. App identities are refused until app
-verification is implemented. On success it replies with the bound id.
+file and `/proc` executable identity. App ids have the form
+`com.albox.app.<name>` (non-empty lowercase ASCII letters, digits or hyphens; at
+most 64 bytes total). The broker asks `com.albox.system.dispatcher` with an
+`identify_pid` request containing the peer pid, from
+`com.albox.system.ipc-broker`; one 1-second deadline covers the write and reply
+wait. The reply's `app_id` and `start_time` must match the claimed id and the
+process starttime read before the query, and starttime is re-read after the reply.
+Every failure refuses the hello as `identity_refused`. The dispatcher must reject
+`identify_pid` requests from anyone other than the broker. This check is inert
+until C5 (T848) binds the dispatcher to the bus with `com.albox.app.<name>` ids;
+until then, app hellos are refused because no dispatcher is bound. On success the
+broker replies with the bound id.
 
 Requests are addressed with `to`; the broker stamps `from`, replaces request ids,
 and maps replies back to the caller's id. An unavailable target fails immediately.
@@ -82,12 +97,18 @@ Broker errors are `identity_refused`, `id_in_use`, `bad_envelope`,
 `unknown_op`. Pre-hello peers are limited to 16 (64 total); each caller may hold
 64 pending requests. A local client can still consume those unbound slots briefly,
 so a hello flood can delay new peers by a timeout window; application isolation is
-handled separately (T826).
+handled separately (T826). An app hello holds its unbound slot for up to one second
+while verification runs; 16 concurrent app hellos can delay other hellos, the same
+exposure as C1's two-second pre-hello deadline.
 
-**Trust.** A daemon hello checks its uid, executable path, and process starttime
-at bind time only. A same-uid process can pass a connected descriptor to a child
-that subsequently execs, so executable verification is not stronger than the uid
-boundary. The broker supplies identity routing, not per-service authorization.
+**Trust.** Daemon and app starttime is read at verification time, not at accept.
+A peer that exits after hello whose pid is reused by the claimed process before
+verification could pass; this needs a pid wrap within about one second and is a
+residual risk shared with C1. A daemon hello also checks its uid and executable
+path at bind time only. A same-uid process can pass a connected descriptor to a
+child that subsequently execs, so executable verification is not stronger than
+the uid boundary. The broker supplies identity routing, not per-service
+authorization.
 
 A broker closes connections on EOF and during process exit. It accepts idle peers;
 a frame that has started must complete within the two-second frame deadline.

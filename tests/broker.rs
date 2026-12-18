@@ -1,4 +1,7 @@
-use albox_ipc::broker::{verify_daemon, Broker, BrokerConfig, Identity, ProcView, BROKER_ID};
+use albox_ipc::broker::{
+    app_answer_matches, verify_daemon, Broker, BrokerConfig, Identity, ProcView, BROKER_ID,
+    DISPATCHER_ID,
+};
 use albox_ipc::{send_message, BusClient, Deadline, Error, Kind, Message, MAX_REQUEST_LEN};
 use serde_json::json;
 use std::fs;
@@ -28,6 +31,7 @@ fn broker(tag: &str) -> (Broker, PathBuf, PathBuf) {
     identity_file(&d, "com.albox.system.caller", &exe, c.root_uid);
     identity_file(&d, "com.albox.system.worker", &exe, c.root_uid);
     identity_file(&d, "com.albox.system.other", &exe, c.root_uid);
+    identity_file(&d, DISPATCHER_ID, &exe, c.root_uid);
     (Broker::start(c).unwrap(), s, d)
 }
 fn identity_file(d: &std::path::Path, id: &str, exe: &std::path::Path, uid: u32) {
@@ -890,4 +894,240 @@ fn bus_inbound_queue_saturation_is_terminal() {
     b.shutdown();
     let _ = fs::remove_dir_all(d);
     println!("BROKER_LIMITS PASS");
+}
+
+fn start_dispatcher(
+    path: PathBuf,
+    scripted: &'static str,
+) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>) {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let mut dispatcher =
+            BusClient::connect(&path, DISPATCHER_ID, Duration::from_secs(1)).unwrap();
+        ready_tx.send(()).unwrap();
+        let request = dispatcher.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(request.op, "identify_pid");
+        assert_eq!(request.from.as_deref(), Some(BROKER_ID));
+        assert_eq!(request.payload["pid"], std::process::id());
+        if scripted == "unknown_pid" {
+            dispatcher
+                .reply_error(&request, "unknown_pid", "not found")
+                .unwrap();
+        } else {
+            let pid = request.payload["pid"].as_i64().unwrap() as i32;
+            let start_time = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .unwrap()
+                .rsplit_once(')')
+                .unwrap()
+                .1
+                .split_whitespace()
+                .nth(19)
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            dispatcher
+                .reply(
+                    &request,
+                    json!({
+                        "app_id": if scripted == "wrong" { "com.albox.app.other" } else { "com.albox.app.demo" },
+                        "start_time": if scripted == "stale" { start_time + 1 } else { start_time },
+                        "preferences": {}
+                    }),
+                )
+                .unwrap();
+        }
+    });
+    (handle, ready_rx)
+}
+
+#[test]
+fn app_verify_through_dispatcher() {
+    let (b, s, d) = broker("app-verify");
+    let (dispatcher_thread, ready) = start_dispatcher(s.clone(), "right");
+    ready.recv_timeout(Duration::from_secs(1)).unwrap();
+    let app = BusClient::connect(&s, "com.albox.app.demo", Duration::from_millis(100));
+    let app = app.unwrap();
+    dispatcher_thread.join().unwrap();
+    let mut daemon =
+        BusClient::connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let worker = std::thread::spawn(move || {
+        let request = daemon.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(request.from.as_deref(), Some("com.albox.app.demo"));
+        daemon.reply(&request, json!({"ok":true})).unwrap();
+    });
+    let mut app = app;
+    let reply = app
+        .request(
+            "com.albox.system.worker",
+            "ping",
+            json!(null),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(reply.payload, json!({"ok":true}));
+    worker.join().unwrap();
+    drop(app);
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_APP_VERIFY PASS");
+}
+
+#[test]
+fn app_spoof_denied() {
+    let (b, s, d) = broker("app-deny");
+    let one_attempt = Duration::from_millis(100);
+
+    // No dispatcher bound.
+    let err = match BusClient::connect(&s, "com.albox.app.demo", one_attempt) {
+        Err(e) => e,
+        Ok(_) => panic!("app accepted without dispatcher"),
+    };
+    assert!(matches!(err, Error::Remote { ref code, .. } if code == "identity_refused"));
+
+    for response in ["wrong", "stale", "unknown_pid"] {
+        let (handle, ready) = start_dispatcher(s.clone(), response);
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        let err = match BusClient::connect(&s, "com.albox.app.demo", one_attempt) {
+            Err(e) => e,
+            Ok(_) => panic!("spoof accepted"),
+        };
+        assert!(matches!(err, Error::Remote { ref code, .. } if code == "identity_refused"));
+        handle.join().unwrap();
+    }
+    for id in [
+        "com.albox.app.",
+        "com.albox.app.A",
+        &format!("com.albox.app.{}", "a".repeat(51)),
+    ] {
+        let err = match BusClient::connect(&s, id, one_attempt) {
+            Err(e) => e,
+            Ok(_) => panic!("bad app id accepted"),
+        };
+        assert!(matches!(err, Error::Remote { ref code, .. } if code == "identity_refused"));
+    }
+
+    // A silent dispatcher holds the verification slot, but not other connections.
+    let silent = BusClient::connect(&s, DISPATCHER_ID, Duration::from_secs(1)).unwrap();
+    let mut worker =
+        BusClient::connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let worker_thread = std::thread::spawn(move || {
+        let req = worker.recv(Duration::from_secs(2)).unwrap();
+        worker.reply(&req, json!({"alive":true})).unwrap();
+    });
+    let began = Instant::now();
+    let s_for_app = s.clone();
+    let app_thread = std::thread::spawn(move || {
+        BusClient::connect(&s_for_app, "com.albox.app.demo", Duration::from_millis(100))
+    });
+    let mut root = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let answer = root
+        .request(
+            "com.albox.system.worker",
+            "ping",
+            json!(null),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+    assert_eq!(answer.payload, json!({"alive":true}));
+    worker_thread.join().unwrap();
+    let err = match app_thread.join().unwrap() {
+        Err(e) => e,
+        Ok(_) => panic!("silent dispatcher accepted app"),
+    };
+    assert!(matches!(err, Error::Remote { ref code, .. } if code == "identity_refused"));
+    assert!(began.elapsed() < Duration::from_secs(2));
+    drop(silent);
+    drop(root);
+
+    // End-to-end smoke for a non-reading dispatcher; the refusing path is not
+    // asserted here. The single-deadline behavior is proved by broker unit tests.
+    let raw_dispatcher = UnixStream::connect(&s).unwrap();
+    let hello =
+        Message::new(Kind::Request, 1, "hello", json!({"id":DISPATCHER_ID})).with_to(BROKER_ID);
+    send_message(
+        &raw_dispatcher,
+        hello,
+        MAX_REQUEST_LEN,
+        None,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    let hello_reply = albox_ipc::recv_message(
+        &raw_dispatcher,
+        albox_ipc::MAX_REPLY_LEN,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    assert_eq!(hello_reply.message.kind, Kind::Reply);
+    let s_for_filler = s.clone();
+    let filler = std::thread::spawn(move || {
+        let mut root = BusClient::connect(&s_for_filler, "root", Duration::from_secs(1)).unwrap();
+        let payload = json!({"data":"x".repeat(32 * 1024)});
+        for _ in 0..256 {
+            if root
+                .send_event(DISPATCHER_ID, "fill", payload.clone())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let began = Instant::now();
+    let err = match BusClient::connect(&s, "com.albox.app.demo", one_attempt) {
+        Err(e) => e,
+        Ok(_) => panic!("app accepted with non-reading dispatcher"),
+    };
+    assert!(matches!(err, Error::Remote { ref code, .. } if code == "identity_refused"));
+    assert!(began.elapsed() < Duration::from_secs(2));
+    filler.join().unwrap();
+    drop(raw_dispatcher);
+
+    let answer = Message::new(
+        Kind::Reply,
+        1,
+        "identify_pid",
+        json!({"app_id":"com.albox.app.demo","start_time":7,"preferences":[]}),
+    );
+    assert!(app_answer_matches(
+        "com.albox.app.demo",
+        7,
+        Some(7),
+        &answer
+    ));
+    for (claim, before, after, msg) in [
+        ("com.albox.app.other", 7, Some(7), answer.clone()),
+        ("com.albox.app.demo", 8, Some(7), answer.clone()),
+        ("com.albox.app.demo", 7, Some(8), answer.clone()),
+        ("com.albox.app.demo", 7, None, answer.clone()),
+        (
+            "com.albox.app.demo",
+            7,
+            Some(7),
+            Message::new(Kind::Error, 1, "identify_pid", answer.payload.clone()),
+        ),
+        (
+            "com.albox.app.demo",
+            7,
+            Some(7),
+            Message::new(Kind::Reply, 1, "identify_pid", json!({"start_time":7})),
+        ),
+        (
+            "com.albox.app.demo",
+            7,
+            Some(7),
+            Message::new(
+                Kind::Reply,
+                1,
+                "identify_pid",
+                json!({"app_id":"com.albox.app.demo"}),
+            ),
+        ),
+    ] {
+        assert!(!app_answer_matches(claim, before, after, &msg));
+    }
+    assert_eq!(b.pending_len(), 0);
+    b.shutdown();
+    let _ = fs::remove_dir_all(d);
+    println!("BROKER_APP_SPOOF_DENY PASS");
 }

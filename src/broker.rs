@@ -11,12 +11,14 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub const BROKER_ID: &str = "com.albox.system.ipc-broker";
 pub const ROOT_ID: &str = "root";
+pub const DISPATCHER_ID: &str = "com.albox.system.dispatcher";
+const APP_VERIFY_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct BrokerConfig {
@@ -55,9 +57,13 @@ pub struct Identity {
     pub uid: u32,
 }
 #[derive(Clone)]
+enum Waiter {
+    Peer { caller: Arc<Peer>, caller_id: u64 },
+    Broker(mpsc::Sender<Message>),
+}
+#[derive(Clone)]
 struct Pending {
-    caller: Arc<Peer>,
-    caller_id: u64,
+    waiter: Waiter,
     target: Arc<Peer>,
 }
 struct Peer {
@@ -133,6 +139,67 @@ pub fn verify_daemon(entry: &Identity, cred: PeerCred, proc: &impl ProcView) -> 
 pub trait ProcView {
     fn exe(&self, pid: i32) -> Option<PathBuf>;
     fn starttime(&self, pid: i32) -> Option<u64>;
+}
+
+pub fn app_answer_matches(claim: &str, before: u64, after: Option<u64>, answer: &Message) -> bool {
+    answer.kind == Kind::Reply
+        && answer.payload.get("app_id").and_then(Value::as_str) == Some(claim)
+        && answer.payload.get("start_time").and_then(Value::as_u64) == Some(before)
+        && after == Some(before)
+}
+
+fn valid_app_id(id: &str) -> bool {
+    let Some(name) = id.strip_prefix("com.albox.app.") else {
+        return false;
+    };
+    !name.is_empty()
+        && id.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn verify_app(claim: &str, cred: PeerCred, state: &State, proc: &impl ProcView) -> bool {
+    let deadline = Deadline::after(APP_VERIFY_TIMEOUT);
+    if !valid_app_id(claim) || cred.pid <= 0 {
+        return false;
+    }
+    let Some(before) = proc.starttime(cred.pid) else {
+        return false;
+    };
+    let Some(dispatcher) = state.ids.lock().unwrap().get(DISPATCHER_ID).cloned() else {
+        return false;
+    };
+    let bid = state.next.fetch_add(1, Ordering::SeqCst);
+    let (tx, rx) = mpsc::channel();
+    state.pending.lock().unwrap().insert(
+        bid,
+        Pending {
+            waiter: Waiter::Broker(tx),
+            target: dispatcher.clone(),
+        },
+    );
+    let mut request = Message::new(Kind::Request, bid, "identify_pid", json!({"pid":cred.pid}))
+        .with_to(DISPATCHER_ID);
+    request.from = Some(BROKER_ID.to_owned());
+    let sent = {
+        let _guard = dispatcher.write.lock().unwrap();
+        send_message(&dispatcher.stream, request, MAX_REQUEST_LEN, None, deadline)
+    };
+    if sent.is_err() {
+        let _ = dispatcher.stream.shutdown(std::net::Shutdown::Both);
+    }
+    let answer = if sent.is_ok() {
+        deadline
+            .remaining()
+            .ok()
+            .and_then(|remaining| rx.recv_timeout(remaining).ok())
+    } else {
+        None
+    };
+    state.pending.lock().unwrap().remove(&bid);
+    answer
+        .is_some_and(|answer| app_answer_matches(claim, before, proc.starttime(cred.pid), &answer))
 }
 struct LinuxProc;
 impl ProcView for LinuxProc {
@@ -334,7 +401,7 @@ fn connection(
     let valid = if id == ROOT_ID {
         peer.cred.uid == cfg.root_uid
     } else if id.starts_with("com.albox.app.") {
-        false
+        verify_app(&id, peer.cred, &state, &LinuxProc)
     } else {
         identities
             .get(&id)
@@ -473,7 +540,7 @@ fn connection(
                     let mut pending = state.pending.lock().unwrap();
                     if pending
                         .values()
-                        .filter(|p| Arc::ptr_eq(&p.caller, &peer))
+                        .filter(|p| matches!(&p.waiter, Waiter::Peer { caller, .. } if Arc::ptr_eq(caller, &peer)))
                         .count()
                         >= cfg.max_pending_per_caller
                     {
@@ -495,8 +562,10 @@ fn connection(
                     pending.insert(
                         bid,
                         Pending {
-                            caller: peer.clone(),
-                            caller_id: m.id,
+                            waiter: Waiter::Peer {
+                                caller: peer.clone(),
+                                caller_id: m.id,
+                            },
                             target: target.clone(),
                         },
                     );
@@ -528,11 +597,18 @@ fn connection(
                     drop_note(&state, &peer, "reply_unmatched", m.id);
                 }
                 if let Some(p) = p {
-                    let mut out = m;
-                    out.id = p.caller_id;
-                    out.from = Some(myid);
-                    if send(&p.caller, out, MAX_REPLY_LEN, cfg.write_timeout).is_err() {
-                        let _ = p.caller.stream.shutdown(std::net::Shutdown::Both);
+                    match p.waiter {
+                        Waiter::Peer { caller, caller_id } => {
+                            let mut out = m;
+                            out.id = caller_id;
+                            out.from = Some(myid);
+                            if send(&caller, out, MAX_REPLY_LEN, cfg.write_timeout).is_err() {
+                                let _ = caller.stream.shutdown(std::net::Shutdown::Both);
+                            }
+                        }
+                        Waiter::Broker(tx) => {
+                            let _ = tx.send(m);
+                        }
                     }
                 }
             }
@@ -579,10 +655,12 @@ fn close_peer(peer: &Arc<Peer>, state: &Arc<State>) {
     let mut pending = state.pending.lock().unwrap();
     let mut notify = Vec::new();
     pending.retain(|_, p| {
-        if Arc::ptr_eq(&p.caller, peer) {
+        if matches!(&p.waiter, Waiter::Peer { caller, .. } if Arc::ptr_eq(caller, peer)) {
             false
         } else if Arc::ptr_eq(&p.target, peer) {
-            notify.push((p.caller.clone(), p.caller_id));
+            if let Waiter::Peer { caller, caller_id } = &p.waiter {
+                notify.push((caller.clone(), *caller_id));
+            }
             false
         } else {
             true
@@ -598,4 +676,123 @@ fn close_peer(peer: &Arc<Peer>, state: &Arc<State>) {
         );
     }
     let _ = peer.stream.shutdown(std::net::Shutdown::Both);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct FixedProc(u64);
+
+    impl ProcView for FixedProc {
+        fn exe(&self, _: i32) -> Option<PathBuf> {
+            None
+        }
+
+        fn starttime(&self, _: i32) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+
+    fn state_with_dispatcher() -> (Arc<State>, Arc<Peer>, UnixStream) {
+        let (broker_stream, far_end) = UnixStream::pair().unwrap();
+        let peer = Arc::new(Peer {
+            stream: broker_stream,
+            cred: PeerCred {
+                uid: unsafe { libc::getuid() },
+                gid: unsafe { libc::getgid() },
+                pid: std::process::id() as i32,
+            },
+            id: Mutex::new(Some(DISPATCHER_ID.to_owned())),
+            write: Mutex::new(()),
+            alive: AtomicBool::new(true),
+            drop_count: AtomicU64::new(0),
+            drop_suppressed: AtomicBool::new(false),
+        });
+        let mut ids = HashMap::new();
+        ids.insert(DISPATCHER_ID.to_owned(), peer.clone());
+        let state = Arc::new(State {
+            peers: Mutex::new(vec![peer.clone()]),
+            ids: Mutex::new(ids),
+            pending: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+            stop: AtomicBool::new(false),
+            drop_notes: Mutex::new(VecDeque::new()),
+        });
+        (state, peer, far_end)
+    }
+
+    fn test_cred() -> PeerCred {
+        PeerCred {
+            uid: unsafe { libc::getuid() },
+            gid: unsafe { libc::getgid() },
+            pid: std::process::id() as i32,
+        }
+    }
+
+    #[test]
+    fn app_verify_one_deadline_lock_wait() {
+        let (state, dispatcher, _far_end) = state_with_dispatcher();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let lock_holder = {
+            let dispatcher = dispatcher.clone();
+            thread::spawn(move || {
+                let _guard = dispatcher.write.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                thread::sleep(Duration::from_millis(700));
+            })
+        };
+        locked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        let started = Instant::now();
+        assert!(!verify_app(
+            "com.albox.app.demo",
+            test_cred(),
+            &state,
+            &FixedProc(7),
+        ));
+        let elapsed = started.elapsed();
+        assert!((Duration::from_millis(900)..=Duration::from_millis(1450)).contains(&elapsed));
+        assert!(state.pending.lock().unwrap().is_empty());
+        lock_holder.join().unwrap();
+        println!("BROKER_APP_DEADLINE PASS");
+    }
+
+    #[test]
+    fn app_verify_one_deadline_saturated() {
+        let (state, dispatcher, _far_end) = state_with_dispatcher();
+        dispatcher.stream.set_nonblocking(true).unwrap();
+        let chunk = [0u8; 32];
+        loop {
+            match (&dispatcher.stream).write(&chunk) {
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("failed while filling dispatcher socket: {error}"),
+            }
+        }
+        assert!(matches!(
+            (&dispatcher.stream).write(&chunk),
+            Err(ref error) if error.kind() == ErrorKind::WouldBlock
+        ));
+        dispatcher.stream.set_nonblocking(false).unwrap();
+
+        let started = Instant::now();
+        assert!(!verify_app(
+            "com.albox.app.demo",
+            test_cred(),
+            &state,
+            &FixedProc(7),
+        ));
+        let elapsed = started.elapsed();
+        assert!((Duration::from_millis(900)..=Duration::from_millis(1450)).contains(&elapsed));
+        assert!(state.pending.lock().unwrap().is_empty());
+        assert!((&dispatcher.stream).write(&chunk).is_err());
+        println!("BROKER_APP_DEADLINE PASS");
+    }
 }
