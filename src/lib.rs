@@ -5,6 +5,7 @@
 pub mod broker;
 mod bus;
 mod client;
+pub mod debuglog;
 mod error;
 mod fd;
 mod frame;
