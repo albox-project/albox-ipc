@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "Unlicense"
 description = "Albox IPC: length-prefixed versioned JSON over Unix sockets, with SO_PEERCRED and SCM_RIGHTS"
+repository = "https://github.com/albox-project/albox-ipc"
+readme = "README.md"
+keywords = ["ipc", "unix-socket", "linux", "embedded"]
+exclude = ["AGENTS.md"]
 
 [lib]
 name = "albox_ipc"
