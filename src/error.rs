@@ -41,6 +41,11 @@ pub enum Error {
         code: String,
         message: String,
     },
+    /// Broker socket SO_PEERCRED uid did not match the expected uid.
+    UnexpectedPeerUid {
+        expected: u32,
+        got: u32,
+    },
     /// Socket path does not fit sockaddr_un.
     PathTooLong,
 }
@@ -66,6 +71,9 @@ impl fmt::Display for Error {
                 write!(f, "fd marker {marked} but fd attached {attached}")
             }
             Error::Remote { code, message } => write!(f, "remote error {code}: {message}"),
+            Error::UnexpectedPeerUid { expected, got } => {
+                write!(f, "unexpected peer uid {got}, expected {expected}")
+            }
             Error::PathTooLong => write!(f, "socket path too long"),
         }
     }

@@ -1,6 +1,6 @@
 use crate::{
-    recv_message, send_message, Deadline, Error, Kind, Message, Result, MAX_REPLY_LEN,
-    MAX_REQUEST_LEN,
+    peer_credentials, recv_message, send_message, Deadline, Error, Kind, Message, Result,
+    MAX_REPLY_LEN, MAX_REQUEST_LEN,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -17,13 +17,28 @@ pub struct BusClient {
     closed: bool,
 }
 impl BusClient {
-    pub fn connect(path: impl AsRef<Path>, id: impl Into<String>, wait: Duration) -> Result<Self> {
+    pub fn connect(
+        path: impl AsRef<Path>,
+        id: impl Into<String>,
+        wait: Duration,
+        expected_uid: u32,
+    ) -> Result<Self> {
         let id = id.into();
         let end = Instant::now() + wait;
         let mut last = Error::Closed;
         while Instant::now() < end {
             match UnixStream::connect(path.as_ref()) {
                 Ok(stream) => {
+                    match peer_credentials(&stream) {
+                        Ok(cred) if cred.uid != expected_uid => {
+                            return Err(Error::UnexpectedPeerUid {
+                                expected: expected_uid,
+                                got: cred.uid,
+                            });
+                        }
+                        Err(e) => return Err(e.into()),
+                        Ok(_) => {}
+                    }
                     let hello = Message::new(Kind::Request, 1, "hello", json!({"id":id}))
                         .with_to(crate::broker::BROKER_ID);
                     if send_message(

@@ -24,6 +24,7 @@ fn help_lists_usage() {
     assert!(
         text.contains("--socket")
             && text.contains("--bus")
+            && text.contains("--broker-uid")
             && text.contains("--to")
             && text.contains("--as")
             && text.contains("OP [JSON_PAYLOAD]")
@@ -148,7 +149,8 @@ fn bus_mode() {
     config.trusted_owner = uid;
     let broker = Broker::start(config).unwrap();
     let mut worker =
-        BusClient::connect(&path, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+        BusClient::connect(&path, "com.albox.system.worker", Duration::from_secs(1), uid)
+            .unwrap();
     let thread = std::thread::spawn(move || {
         let mut observed = Vec::new();
         for _ in 0..3 {
@@ -162,12 +164,20 @@ fn bus_mode() {
         }
         observed
     });
+    let uid_arg = uid.to_string();
     let bin =
         std::env::var_os("ALBOXCTL_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_alboxctl").into());
     let out = ctl()
         .args(["--bus"])
         .arg(&path)
-        .args(["--to", "com.albox.system.worker", "ping", r#"{"a":1}"#])
+        .args([
+            "--broker-uid",
+            &uid_arg,
+            "--to",
+            "com.albox.system.worker",
+            "ping",
+            r#"{"a":1}"#,
+        ])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -177,6 +187,8 @@ fn bus_mode() {
         .args(["--bus"])
         .arg(&path)
         .args([
+            "--broker-uid",
+            &uid_arg,
             "--as",
             "com.albox.system.ctl",
             "--to",
@@ -189,7 +201,13 @@ fn bus_mode() {
     let out = ctl()
         .args(["--bus"])
         .arg(&path)
-        .args(["--to", "com.albox.system.worker", "deny"])
+        .args([
+            "--broker-uid",
+            &uid_arg,
+            "--to",
+            "com.albox.system.worker",
+            "deny",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -197,7 +215,13 @@ fn bus_mode() {
     let out = ctl()
         .args(["--bus"])
         .arg(&path)
-        .args(["--to", "com.albox.system.nobody", "ping"])
+        .args([
+            "--broker-uid",
+            &uid_arg,
+            "--to",
+            "com.albox.system.nobody",
+            "ping",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -210,6 +234,8 @@ fn bus_mode() {
         .args(["--bus"])
         .arg(&path)
         .args([
+            "--broker-uid",
+            &uid_arg,
             "--as",
             "com.albox.app.demo",
             "--to",
@@ -226,6 +252,8 @@ fn bus_mode() {
         .args(["--bus"])
         .arg(path.with_extension("missing"))
         .args([
+            "--broker-uid",
+            &uid_arg,
             "--to",
             "com.albox.system.worker",
             "--timeout",
@@ -235,11 +263,70 @@ fn bus_mode() {
         .output()
         .unwrap();
     assert_eq!(unreachable.status.code(), Some(2), "{unreachable:?}");
+    let wrong_uid = ctl()
+        .args(["--bus"])
+        .arg(&path)
+        .args([
+            "--broker-uid",
+            &uid.wrapping_add(1).to_string(),
+            "--to",
+            "com.albox.system.worker",
+            "--timeout",
+            "1000",
+            "ping",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wrong_uid.status.code(), Some(2), "{wrong_uid:?}");
+    assert!(String::from_utf8_lossy(&wrong_uid.stderr).contains("unexpected peer uid"));
+    let missing_uid = ctl()
+        .args(["--bus"])
+        .arg(&path)
+        .args(["--to", "com.albox.system.worker", "ping"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_uid.status.code(), Some(2), "{missing_uid:?}");
+    assert!(
+        String::from_utf8_lossy(&missing_uid.stderr).contains("--bus requires --broker-uid"),
+        "{missing_uid:?}"
+    );
+    let bad_uid = ctl()
+        .args(["--bus"])
+        .arg(&path)
+        .args([
+            "--broker-uid",
+            "not-a-uid",
+            "--to",
+            "com.albox.system.worker",
+            "ping",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_uid.status.code(), Some(2), "{bad_uid:?}");
+    assert!(
+        String::from_utf8_lossy(&bad_uid.stderr).contains("bad --broker-uid"),
+        "{bad_uid:?}"
+    );
+    let socket_with_uid = ctl()
+        .args([
+            "--socket",
+            "/tmp/x",
+            "--broker-uid",
+            &uid_arg,
+            "ping",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(socket_with_uid.status.code(), Some(2), "{socket_with_uid:?}");
+    assert!(
+        String::from_utf8_lossy(&socket_with_uid.stderr).contains("require --bus"),
+        "{socket_with_uid:?}"
+    );
     assert_eq!(
         ctl()
             .args(["--bus"])
             .arg(&path)
-            .arg("ping")
+            .args(["--broker-uid", &uid_arg, "ping"])
             .output()
             .unwrap()
             .status

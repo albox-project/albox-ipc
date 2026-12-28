@@ -18,6 +18,13 @@ fn base(tag: &str) -> (PathBuf, PathBuf) {
         std::env::temp_dir().join(format!("albox-ident-{n}")),
     )
 }
+fn connect(
+    path: impl AsRef<std::path::Path>,
+    id: impl Into<String>,
+    wait: Duration,
+) -> Result<BusClient, Error> {
+    BusClient::connect(path, id, wait, unsafe { libc::geteuid() })
+}
 fn broker(tag: &str) -> (Broker, PathBuf, PathBuf) {
     let (s, d) = base(tag);
     let _ = fs::remove_file(&s);
@@ -56,15 +63,15 @@ fn hello(s: &UnixStream, id: &str) -> Result<(), Error> {
 #[test]
 fn root_identity_and_rebind() {
     let (b, s, d) = broker("hello");
-    let a = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let a = connect(&s, "root", Duration::from_secs(1)).unwrap();
     assert_eq!(a.id(), "root");
-    let err = match BusClient::connect(&s, "root", Duration::from_millis(500)) {
+    let err = match connect(&s, "root", Duration::from_millis(500)) {
         Err(e) => e,
         Ok(_) => panic!("duplicate identity bound"),
     };
     assert!(matches!(err,Error::Remote{ref code,..} if code=="id_in_use"));
     drop(a);
-    let a = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let a = connect(&s, "root", Duration::from_secs(1)).unwrap();
     drop(a);
     b.shutdown();
     let (s2, d2) = base("wrong-root");
@@ -75,7 +82,7 @@ fn root_identity_and_rebind() {
     cfg.root_uid = unsafe { libc::getuid() + 1 };
     cfg.trusted_owner = unsafe { libc::getuid() };
     let wrong_root_broker = Broker::start(cfg).unwrap();
-    let refused = match BusClient::connect(&s2, "root", Duration::from_millis(300)) {
+    let refused = match connect(&s2, "root", Duration::from_millis(300)) {
         Err(e) => e,
         Ok(_) => panic!("wrong root uid accepted"),
     };
@@ -106,14 +113,14 @@ fn identity_file_uid_and_starttime_matrix() {
     cfg.root_uid = uid;
     cfg.trusted_owner = uid;
     let b = Broker::start(cfg).unwrap();
-    let bound = BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let bound = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     drop(bound);
     for bad_id in [
         "com.albox.system.wronguid",
         "com.albox.system.wrongexe",
         "com.albox.app.nope",
     ] {
-        let err = match BusClient::connect(&s, bad_id, Duration::from_millis(300)) {
+        let err = match connect(&s, bad_id, Duration::from_millis(300)) {
             Err(e) => e,
             Ok(_) => panic!("invalid identity accepted: {bad_id}"),
         };
@@ -208,10 +215,10 @@ fn hello_retry_and_prehello_deadline() {
         c.trusted_owner = c.root_uid;
         Broker::start(c).unwrap()
     });
-    let a = BusClient::connect(&s, "root", Duration::from_secs(3)).unwrap();
+    let a = connect(&s, "root", Duration::from_secs(3)).unwrap();
     drop(a);
     let invalid_start = Instant::now();
-    let invalid = BusClient::connect(&s, "com.albox.system.never", Duration::from_secs(3));
+    let invalid = connect(&s, "com.albox.system.never", Duration::from_secs(3));
     assert!(matches!(invalid, Err(Error::Remote { ref code, .. }) if code == "identity_refused"));
     assert!(
         (Duration::from_millis(2800)..=Duration::from_secs(4)).contains(&invalid_start.elapsed())
@@ -235,9 +242,9 @@ fn hello_retry_and_prehello_deadline() {
 #[test]
 fn routed_error_event_idle_shutdown() {
     let (b, s, d) = broker("route");
-    let mut a = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let mut a = connect(&s, "root", Duration::from_secs(1)).unwrap();
     let mut target =
-        BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     let h = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
         let r = target.recv(Duration::from_secs(2)).unwrap();
@@ -301,7 +308,7 @@ fn no_fd_and_socket_path_cases() {
     .unwrap();
     assert_eq!(refusal.message.payload["code"], "fd_not_allowed");
     let mut target =
-        BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     let responder = std::thread::spawn(move || {
         let req = target.recv(Duration::from_secs(1)).unwrap();
         target.reply(&req, json!("still-open")).unwrap();
@@ -368,8 +375,8 @@ fn no_fd_and_socket_path_cases() {
 fn slow_peer_other_route_survives() {
     let (b, s, d) = broker("slow");
     let mut flood =
-        BusClient::connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
-    let mut slow = BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
+    let mut slow = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     let start = Instant::now();
     for _ in 0..100 {
         if flood
@@ -380,9 +387,9 @@ fn slow_peer_other_route_survives() {
         }
     }
     let mut worker =
-        BusClient::connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
     let mut other =
-        BusClient::connect(&s, "com.albox.system.other", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.other", Duration::from_secs(1)).unwrap();
     let answer = std::thread::spawn(move || {
         let req = other.recv(Duration::from_secs(1)).unwrap();
         other.reply(&req, json!("ok")).unwrap();
@@ -468,7 +475,7 @@ fn pending_limit_and_unbound_cap() {
     )
     .unwrap();
     let mut target =
-        BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     for id in 1..=65 {
         let m = Message::new(Kind::Request, id, "hold", json!({})).with_to("com.albox.system.test");
         send_message(
@@ -515,8 +522,8 @@ fn prehello_connection_cap() {
     let exe = std::env::current_exe().unwrap();
     identity_file(&d, "com.albox.system.test", &exe, cfg.root_uid);
     let b = Broker::start(cfg).unwrap();
-    let mut root = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
-    let mut peer = BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let mut root = connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let mut peer = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     let mut silent = Vec::new();
     for _ in 0..16 {
         silent.push(UnixStream::connect(&s).unwrap());
@@ -587,9 +594,9 @@ fn hard_connection_cap_and_slowloris_request_limit() {
     .unwrap();
     raw.write_all(&[50, 0]).unwrap();
     let mut worker =
-        BusClient::connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
     let mut other =
-        BusClient::connect(&s, "com.albox.system.other", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.other", Duration::from_secs(1)).unwrap();
     let responder = std::thread::spawn(move || {
         let request = other.recv(Duration::from_secs(1)).unwrap();
         other.reply(&request, json!("unblocked")).unwrap();
@@ -616,11 +623,11 @@ fn hard_connection_cap_and_slowloris_request_limit() {
 #[test]
 fn oversized_request_and_wrong_target_reply_are_rejected() {
     let (b, s, d) = broker("spoof");
-    let mut a = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let mut a = connect(&s, "root", Duration::from_secs(1)).unwrap();
     let mut target =
-        BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     let mut attacker =
-        BusClient::connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
     let (req_tx, req_rx) = std::sync::mpsc::channel();
     let target_thread = std::thread::spawn(move || {
         let req = target.recv(Duration::from_secs(3)).unwrap();
@@ -678,7 +685,7 @@ fn oversized_request_and_wrong_target_reply_are_rejected() {
 #[test]
 fn broker_exit_wakes_blocked_recv() {
     let (b, s, d) = broker("exit-eof");
-    let mut client = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let mut client = connect(&s, "root", Duration::from_secs(1)).unwrap();
     let (thread_tx, thread_rx) = std::sync::mpsc::channel();
     let waiter = std::thread::spawn(move || {
         thread_tx.send(()).unwrap();
@@ -695,9 +702,9 @@ fn broker_exit_wakes_blocked_recv() {
 #[test]
 fn target_disconnect_fails_pending_request() {
     let (b, s, d) = broker("target-drop");
-    let mut caller = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let mut caller = connect(&s, "root", Duration::from_secs(1)).unwrap();
     let mut target =
-        BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     let wait = std::thread::spawn(move || {
         let _ = target.recv(Duration::from_secs(2));
         drop(target);
@@ -846,9 +853,9 @@ fn malformed_envelope_and_first_frame_are_refused() {
 fn bus_inbound_queue_saturation_is_terminal() {
     let (b, s, d) = broker("queue-full");
     let mut waiter =
-        BusClient::connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
-    let target = BusClient::connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
-    let sender = BusClient::connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let target = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let sender = connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
     let waiting = std::thread::spawn(move || {
         let result = waiter.request(
             "com.albox.system.test",
@@ -903,7 +910,7 @@ fn start_dispatcher(
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
         let mut dispatcher =
-            BusClient::connect(&path, DISPATCHER_ID, Duration::from_secs(1)).unwrap();
+            connect(&path, DISPATCHER_ID, Duration::from_secs(1)).unwrap();
         ready_tx.send(()).unwrap();
         let request = dispatcher.recv(Duration::from_secs(2)).unwrap();
         assert_eq!(request.op, "identify_pid");
@@ -945,11 +952,11 @@ fn app_verify_through_dispatcher() {
     let (b, s, d) = broker("app-verify");
     let (dispatcher_thread, ready) = start_dispatcher(s.clone(), "right");
     ready.recv_timeout(Duration::from_secs(1)).unwrap();
-    let app = BusClient::connect(&s, "com.albox.app.demo", Duration::from_millis(100));
+    let app = connect(&s, "com.albox.app.demo", Duration::from_millis(100));
     let app = app.unwrap();
     dispatcher_thread.join().unwrap();
     let mut daemon =
-        BusClient::connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
     let worker = std::thread::spawn(move || {
         let request = daemon.recv(Duration::from_secs(2)).unwrap();
         assert_eq!(request.from.as_deref(), Some("com.albox.app.demo"));
@@ -978,7 +985,7 @@ fn app_spoof_denied() {
     let one_attempt = Duration::from_millis(100);
 
     // No dispatcher bound.
-    let err = match BusClient::connect(&s, "com.albox.app.demo", one_attempt) {
+    let err = match connect(&s, "com.albox.app.demo", one_attempt) {
         Err(e) => e,
         Ok(_) => panic!("app accepted without dispatcher"),
     };
@@ -987,7 +994,7 @@ fn app_spoof_denied() {
     for response in ["wrong", "stale", "unknown_pid"] {
         let (handle, ready) = start_dispatcher(s.clone(), response);
         ready.recv_timeout(Duration::from_secs(1)).unwrap();
-        let err = match BusClient::connect(&s, "com.albox.app.demo", one_attempt) {
+        let err = match connect(&s, "com.albox.app.demo", one_attempt) {
             Err(e) => e,
             Ok(_) => panic!("spoof accepted"),
         };
@@ -999,7 +1006,7 @@ fn app_spoof_denied() {
         "com.albox.app.A",
         &format!("com.albox.app.{}", "a".repeat(51)),
     ] {
-        let err = match BusClient::connect(&s, id, one_attempt) {
+        let err = match connect(&s, id, one_attempt) {
             Err(e) => e,
             Ok(_) => panic!("bad app id accepted"),
         };
@@ -1007,9 +1014,9 @@ fn app_spoof_denied() {
     }
 
     // A silent dispatcher holds the verification slot, but not other connections.
-    let silent = BusClient::connect(&s, DISPATCHER_ID, Duration::from_secs(1)).unwrap();
+    let silent = connect(&s, DISPATCHER_ID, Duration::from_secs(1)).unwrap();
     let mut worker =
-        BusClient::connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+        connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
     let worker_thread = std::thread::spawn(move || {
         let req = worker.recv(Duration::from_secs(2)).unwrap();
         worker.reply(&req, json!({"alive":true})).unwrap();
@@ -1017,9 +1024,9 @@ fn app_spoof_denied() {
     let began = Instant::now();
     let s_for_app = s.clone();
     let app_thread = std::thread::spawn(move || {
-        BusClient::connect(&s_for_app, "com.albox.app.demo", Duration::from_millis(100))
+        connect(&s_for_app, "com.albox.app.demo", Duration::from_millis(100))
     });
-    let mut root = BusClient::connect(&s, "root", Duration::from_secs(1)).unwrap();
+    let mut root = connect(&s, "root", Duration::from_secs(1)).unwrap();
     let answer = root
         .request(
             "com.albox.system.worker",
@@ -1061,7 +1068,7 @@ fn app_spoof_denied() {
     assert_eq!(hello_reply.message.kind, Kind::Reply);
     let s_for_filler = s.clone();
     let filler = std::thread::spawn(move || {
-        let mut root = BusClient::connect(&s_for_filler, "root", Duration::from_secs(1)).unwrap();
+        let mut root = connect(&s_for_filler, "root", Duration::from_secs(1)).unwrap();
         let payload = json!({"data":"x".repeat(32 * 1024)});
         for _ in 0..256 {
             if root
@@ -1074,7 +1081,7 @@ fn app_spoof_denied() {
     });
     std::thread::sleep(Duration::from_millis(100));
     let began = Instant::now();
-    let err = match BusClient::connect(&s, "com.albox.app.demo", one_attempt) {
+    let err = match connect(&s, "com.albox.app.demo", one_attempt) {
         Err(e) => e,
         Ok(_) => panic!("app accepted with non-reading dispatcher"),
     };
@@ -1130,4 +1137,53 @@ fn app_spoof_denied() {
     b.shutdown();
     let _ = fs::remove_dir_all(d);
     println!("BROKER_APP_SPOOF_DENY PASS");
+}
+
+#[test]
+fn connect_rejects_unexpected_broker_uid() {
+    let (s, _) = base("wrong-broker-uid");
+    let _ = fs::remove_file(&s);
+    let uid = unsafe { libc::geteuid() };
+    let expected = uid.wrapping_add(1);
+    let listener = UnixListener::bind(&s).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut buf = [0u8; 64];
+        match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                0
+            }
+            Err(e) => panic!("unexpected read error: {e}"),
+        }
+    });
+    let began = Instant::now();
+    let err = match BusClient::connect(&s, "root", Duration::from_secs(3), expected) {
+        Err(e) => e,
+        Ok(_) => panic!("connect accepted unexpected broker uid"),
+    };
+    let elapsed = began.elapsed();
+    assert!(
+        matches!(
+            err,
+            Error::UnexpectedPeerUid {
+                expected: e,
+                got: g,
+            } if e == expected && g == uid
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
+    let bytes_read = server.join().unwrap();
+    assert_eq!(bytes_read, 0, "sent {bytes_read} bytes to impostor broker");
+    let _ = fs::remove_file(&s);
+    println!("BROKER_PEER_UID_CHECK PASS");
 }

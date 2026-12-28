@@ -51,7 +51,7 @@ subscriber detects a skipped event with `Cursor::apply`. No exactly-once guarant
 ## alboxctl
 ```
 alboxctl --socket PATH [--timeout MS] [--watch] OP [JSON_PAYLOAD]
-alboxctl --bus PATH --to ID [--as ID] [--timeout MS] [--watch] OP [JSON_PAYLOAD]
+alboxctl --bus PATH --broker-uid UID --to ID [--as ID] [--timeout MS] [--watch] OP [JSON_PAYLOAD]
 ```
 Direct socket mode prints reply JSON on stdout (exit 0); an error reply prints on
 stderr (exit 1); connection/protocol/usage errors exit 2. Bus mode uses `root` as
@@ -66,7 +66,11 @@ is both the connect/hello retry budget and request deadline (default 5000 ms).
 
 The optional envelope fields `to` and `from` enable identity-addressed messages;
 when absent they are omitted on the wire, preserving v1.0 serialization. The
-broker socket is `/run/albox/ipc-broker.sock`. A new peer must first send a
+broker socket is `/run/albox/ipc-broker.sock`. `BusClient::connect` checks the
+listener's `SO_PEERCRED` uid against `expected_uid` before sending `hello`; on
+mismatch it drops the connection immediately without sending bytes or retrying
+and returns `UnexpectedPeerUid`. On Linux, client-side `SO_PEERCRED` reflects
+the listener's effective UID at `listen()`. A new peer must first send a
 `hello` request to `com.albox.system.ipc-broker` with payload `{"id":"..."}`.
 The broker verifies `root` using SO_PEERCRED or a daemon using its trusted identity
 file and `/proc` executable identity. App ids have the form
