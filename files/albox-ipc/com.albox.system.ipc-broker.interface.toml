@@ -1,0 +1,16 @@
+schema = 1
+service = "com.albox.system.ipc-broker"
+version = 1
+summary = "Broker identity binding"
+
+[requests.hello]
+summary = "Bind a peer identity before sending other requests or events"
+auth_note = "Pre-hello connection only; verifies root via SO_PEERCRED, daemons via identity.d and /proc, apps via dispatcher identify_pid"
+strict_request = false
+errors = ["identity_refused", "id_in_use"]
+
+[requests.hello.payload]
+id = { type = "string" }
+
+[requests.hello.reply]
+id = { type = "string" }

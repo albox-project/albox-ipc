@@ -20,6 +20,25 @@ pub const ROOT_ID: &str = "root";
 pub const DISPATCHER_ID: &str = "com.albox.system.dispatcher";
 const APP_VERIFY_TIMEOUT: Duration = Duration::from_secs(1);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerOp {
+    Hello,
+}
+
+impl BrokerOp {
+    pub const ALL: &'static [Self] = &[Self::Hello];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hello => "hello",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|op| op.as_str() == s)
+    }
+}
+
 #[derive(Clone)]
 pub struct BrokerConfig {
     pub socket: PathBuf,
@@ -381,13 +400,16 @@ fn connection(
         return;
     };
     let m = first.message;
-    if first.fd.is_some()
-        || m.kind != Kind::Request
-        || m.op != "hello"
-        || m.to.as_deref() != Some(BROKER_ID)
-    {
+    let Some(op) = BrokerOp::parse(&m.op) else {
         close_peer(&peer, &state);
         return;
+    };
+    if first.fd.is_some() || m.kind != Kind::Request || m.to.as_deref() != Some(BROKER_ID) {
+        close_peer(&peer, &state);
+        return;
+    }
+    match op {
+        BrokerOp::Hello => {}
     }
     let Some(id) = m
         .payload
@@ -412,7 +434,7 @@ fn connection(
             &peer,
             error(
                 m.id,
-                "hello",
+                op.as_str(),
                 "identity_refused",
                 "identity could not be verified",
             ),
@@ -435,14 +457,14 @@ fn connection(
     if duplicate {
         let _ = send(
             &peer,
-            error(m.id, "hello", "id_in_use", "identity already connected"),
+            error(m.id, op.as_str(), "id_in_use", "identity already connected"),
             MAX_REPLY_LEN,
             cfg.write_timeout,
         );
         close_peer(&peer, &state);
         return;
     }
-    let mut hello = Message::new(Kind::Reply, m.id, "hello", json!({"id":id}));
+    let mut hello = Message::new(Kind::Reply, m.id, op.as_str(), json!({"id":id}));
     hello.from = Some(BROKER_ID.into());
     if send(&peer, hello, MAX_REPLY_LEN, cfg.write_timeout).is_err() {
         close_peer(&peer, &state);
