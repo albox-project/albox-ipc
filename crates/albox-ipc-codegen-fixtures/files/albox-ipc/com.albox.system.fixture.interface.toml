@@ -1,0 +1,107 @@
+schema = 1
+service = "com.albox.system.fixture"
+version = 1
+summary = "Fixture interface covering all albox-ipc-codegen schema shapes"
+
+[requests.strict_set]
+summary = "Strict request with string, int, bool, and keyword field"
+strict_request = true
+errors = ["invalid_arg"]
+
+[requests.strict_set.payload]
+name = { type = "string" }
+count = { type = "int" }
+enabled = { type = "bool" }
+type = { type = "string" }
+
+[requests.strict_set.reply]
+ok = { type = "bool" }
+
+[requests.strict_empty]
+summary = "Strict request with empty payload"
+strict_request = true
+
+[requests.strict_empty.reply]
+ok = { type = "bool" }
+
+[requests.list]
+summary = "Non-strict request with empty payload and rich reply"
+strict_request = false
+
+[requests.list.reply]
+meta = { type = "object", fields = { version = { type = "uint" }, note = { type = "string", required = false } } }
+raw = { type = "object" }
+tags = { type = "array", items = "string" }
+rows = { type = "array", items = { type = "object", fields = { key = { type = "string" }, value = { type = "any", required = false }, type = { type = "string" } } } }
+
+[requests.get]
+summary = "Non-strict request with non-empty payload"
+strict_request = false
+
+[requests.get.payload]
+keys = { type = "array", items = "string" }
+hint = { type = "any", required = false }
+
+[requests.get.reply]
+found = { type = "bool" }
+value = { type = "any", required = false }
+
+[requests.subscribe]
+summary = "Subscribe to fixture events"
+strict_request = false
+
+[requests.subscribe.payload]
+topics = { type = "array", items = "string" }
+
+[requests.subscribe.reply]
+epoch = { type = "uint" }
+
+[requests.large]
+summary = "Large request payload verifying clippy::large_enum_variant allow"
+strict_request = true
+
+[requests.large.payload]
+f01 = { type = "string" }
+f02 = { type = "string" }
+f03 = { type = "string" }
+f04 = { type = "string" }
+f05 = { type = "string" }
+f06 = { type = "string" }
+f07 = { type = "string" }
+f08 = { type = "string" }
+f09 = { type = "string" }
+f10 = { type = "string" }
+f11 = { type = "string" }
+f12 = { type = "string" }
+
+[requests.large.reply]
+ok = { type = "bool" }
+
+[events.changed]
+summary = "Wrapped event with plain object fields data and no discriminator"
+subscribed_via = "subscribe"
+wrapped = true
+
+[events.changed.payload]
+epoch = { type = "uint" }
+seq = { type = "uint" }
+data = { type = "object", fields = { key = { type = "string" }, value = { type = "any" }, revision = { type = "uint" } } }
+
+[events.state_changed]
+summary = "Wrapped event with discriminated variants"
+subscribed_via = "subscribe"
+wrapped = true
+
+[events.state_changed.payload]
+epoch = { type = "uint" }
+seq = { type = "uint" }
+data = { type = "object", discriminator = "kind", variants = { app_updated = { type = { type = "string" }, code = { type = "int" } }, apps_changed = {} } }
+
+[events.state_gap]
+summary = "Bare event emitted when subscriber falls behind"
+subscribed_via = "subscribe"
+wrapped = false
+
+[events.state_gap.payload]
+epoch = { type = "uint" }
+seq = { type = "uint" }

@@ -6,10 +6,30 @@ version = 4
 name = "albox-ipc"
 version = "0.1.0"
 dependencies = [
+ "albox-ipc-codegen",
  "libc",
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "albox-ipc-codegen"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "albox-ipc-codegen-fixtures"
+version = "0.1.0"
+dependencies = [
+ "albox-ipc",
+ "albox-ipc-codegen",
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

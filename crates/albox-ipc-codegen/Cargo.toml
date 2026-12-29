@@ -1,0 +1,14 @@
+[package]
+name = "albox-ipc-codegen"
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+description = "Schema validator and build.rs Rust code generator for Albox IPC interface declarations"
+repository = "https://github.com/albox-project/albox-ipc"
+readme = "README.md"
+keywords = ["ipc", "codegen", "build-script", "albox"]
+exclude = ["AGENTS.md"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }

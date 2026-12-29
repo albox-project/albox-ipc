@@ -12,8 +12,9 @@ Bus terminology is used throughout: `Kind::Request`, `Kind::Reply`, `Kind::Error
 ## Scope and file locations
 
 - **Source paths** in each owning service repository:
-  - `files/albox-ipc/<service-id>.interface.toml`
-  - `files/albox-ipc/<service-id>.acl.toml` (for every bus service except `com.albox.system.ipc-broker`)
+  - Service interface declarations live at `<api-crate>/files/albox-ipc/<service-id>.interface.toml` (single canonical copy bundled by `cargo package` and read by `build.rs` via `CARGO_MANIFEST_DIR`).
+  - The broker's own interface file stays at `files/albox-ipc/com.albox.system.ipc-broker.interface.toml`.
+  - Runtime ACL files stay at repo-root `files/albox-ipc/<service-id>.acl.toml` (for every bus service except `com.albox.system.ipc-broker`; not baked into published API crates).
 - **Target rootfs install paths** (when image integration lands):
   - `/usr/share/albox-ipc/interfaces/<service-id>.toml`
   - `/etc/albox-ipc-broker/acl.d/<service-id>.toml`
@@ -43,25 +44,25 @@ Interface files are TOML 1.0 documents parsed with `#[serde(deny_unknown_fields)
 | `service` | `string` | yes | Bus service id; must match the filename stem before `.interface.toml` (or `.toml` when installed). |
 | `version` | `u32` | yes | Contract version (`>= 1`) for review and humans; not negotiated on the wire. |
 | `summary` | `string` | no | Short human-readable description of the service. |
-| `[requests]` | table | no | Map of `<op>` to request descriptor (default empty). |
+| `[requests]` | table | yes | Non-empty map of `<op>` to request descriptor. |
 | `[events]` | table | no | Map of `<op>` to event descriptor (default empty). |
 
 ### `[requests.<op>]`
 
-`<op>` must be ASCII matching `[a-z][a-z0-9_]*`, 1–64 bytes. Unknown fields are rejected.
+`<op>` must be ASCII matching `[a-z][a-z0-9_]*` with no consecutive underscores `__`, 1–64 bytes. Unknown fields are rejected.
 
 | Key | Type | Required | Description |
 | --- | --- | --- | --- |
 | `summary` | `string` | no | Short description of the request. |
 | `auth_note` | `string` | no | Documents dynamic service-side checks only; never enforces policy. |
 | `strict_request` | `bool` | no | Default `false`. Set `true` when the service rejects unknown request payload fields; `false` when it ignores them. Affects compatibility rules below. |
-| `errors` | `string[]` | no | Default `[]`. Service-specific error codes, each matching `[a-z][a-z0-9_]*`. Broker-level errors (`identity_refused`, `id_in_use`, `bad_envelope`, `target_unavailable`, `fd_not_allowed`, `too_large`, `too_many_pending`, `unknown_op`) are defined once in `docs/protocol.md`. |
+| `errors` | `string[]` | no | Default `[]`. Service-specific error codes, each matching `[a-z][a-z0-9_]*` with no consecutive underscores `__`. Broker-level errors (`identity_refused`, `id_in_use`, `bad_envelope`, `target_unavailable`, `fd_not_allowed`, `too_large`, `too_many_pending`, `unknown_op`) are defined once in `docs/protocol.md`. |
 | `payload` | table | no | Map of field name to field descriptor (default empty). |
 | `reply` | table | no | Map of field name to field descriptor (default empty). |
 
 ### `[events.<op>]`
 
-`<op>` must be ASCII matching `[a-z][a-z0-9_]*`, 1–64 bytes. Unknown fields are rejected.
+`<op>` must be ASCII matching `[a-z][a-z0-9_]*` with no consecutive underscores `__`, 1–64 bytes. Unknown fields are rejected.
 
 | Key | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -78,11 +79,16 @@ Used inside `payload`, `reply`, nested `fields`, and `variants`.
 | --- | --- | --- | --- |
 | `type` | `string` | yes | One of `"string"`, `"int"`, `"uint"`, `"bool"`, `"object"`, `"array"`, `"any"`. |
 | `required` | `bool` | no | Default `true`. |
-| `items` | string or table | when `type = "array"` | Scalar type string or `{ type = "object", fields = { ... } }`. Rejected for other types. |
-| `fields` | table | no | Map of nested field descriptors. Only valid when `type = "object"`. |
-| `discriminator` | `string` | no | Tag field name. Only valid when `type = "object"`. |
-| `variants` | table | no | Map of string tag value to field table. Only valid when `type = "object"` and `discriminator` is set. |
+| `items` | string or table | when `type = "array"` | Scalar type string (excludes `"array"`) or `{ type = "object", fields = { ... } }` (unknown keys rejected). Rejected for other types. |
+| `fields` | table | no | Map of nested field descriptors. Only valid when `type = "object"`; cannot be combined with `discriminator`/`variants`. |
+| `discriminator` | `string` | no | Tag field name. Only valid when `type = "object"` together with non-empty `variants`. Variant field names may not equal `discriminator`. |
+| `variants` | table | no | Non-empty map of string tag value to field table. Only valid when `type = "object"` and `discriminator` is set. |
 | `summary` | `string` | no | Short description of the field. |
+
+Additional codegen/schema constraints:
+- `requests.*.payload` forbids structured `object` (`fields`, `discriminator`, or `variants`) and array-of-object `items`; bare `object`, `any`, and array of scalar remain allowed. Structured objects and array-of-object items belong in `reply` and `events.*.payload`.
+- Field, discriminator, and variant keys must match ASCII `[a-z][a-z0-9_]*` with no consecutive underscores `__`. Non-rawable Rust keywords (`self`, `super`, `crate`) fail codegen; rawable keywords (such as `type`) escape as `r#`. Case-conversion collisions and request op `"new"` fail codegen.
+- `Option<any>` (`Option<serde_json::Value>`) caveat: explicit JSON `null` deserializes as `None` and is dropped on re-serialize with `skip_serializing_if`.
 
 ### Receiver rule
 
@@ -100,8 +106,8 @@ ACL files are TOML 1.0 documents parsed with `#[serde(deny_unknown_fields)]`.
 | --- | --- | --- | --- |
 | `schema` | `u32` | yes | Must be `1`. |
 | `service` | `string` | yes | Bus service id; must match the filename stem before `.acl.toml` (or `.toml` when installed). |
-| `[requests]` | table | no | Maps `<op>` to a non-empty, deduplicated array of caller patterns (default empty). |
-| `[events]` | table | no | Maps `<op>` to `{ to = [...] }`, a non-empty, deduplicated array of recipient patterns (default empty). The sender `from` is implicitly the file's `service`. |
+| `[requests]` | table | no | Maps `<op>` (`[a-z][a-z0-9_]*`, no `__`, 1–64 bytes) to a non-empty, deduplicated array of caller patterns (default empty). |
+| `[events]` | table | no | Maps `<op>` (`[a-z][a-z0-9_]*`, no `__`, 1–64 bytes) to `{ to = [...] }`, a non-empty, deduplicated array of recipient patterns (default empty). The sender `from` is implicitly the file's `service`. |
 
 Default-deny is the planned fixed broker enforcement behaviour: there is **no `default` key** in TOML. Omitting a declared request or event from `.acl.toml` is valid and denies it once enforcement is enabled.
 
@@ -207,6 +213,6 @@ Three independent versions apply:
 
 ## Planned consumers
 
-- Per-service contract tests parse each TOML file with `include_str!` and `toml = "0.8"` against `BrokerOp`, `RegistryOp`, `RegistryEvent`, `DispatcherOp`, and `DispatcherEvent` (`ALL`, exhaustive `as_str`, and `parse` searching `ALL`).
+- Service crates validate and generate Rust bindings using `albox-ipc-codegen` (`pub mod schema` and `build.rs`).
 - Planned broker enforcement adds `--interface-dir DIR --acl-dir DIR` (both or neither, strict `O_NOFOLLOW`/owner/mode checks, fail closed on missing, unsafe, or unparseable files, bad patterns, or unknown service ids; warn-and-ignore on unknown op names).
 - Planned image integration installs both directory trees and checks cross-references with Python `tomllib` at rootfs build time.

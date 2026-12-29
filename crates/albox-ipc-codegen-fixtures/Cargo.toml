@@ -1,0 +1,16 @@
+[package]
+name = "albox-ipc-codegen-fixtures"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+albox-ipc = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+libc = "0.2"
+
+[build-dependencies]
+albox-ipc-codegen = { path = "../albox-ipc-codegen" }
