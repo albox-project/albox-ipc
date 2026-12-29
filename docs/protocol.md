@@ -92,13 +92,18 @@ The broker has no broadcast, subscriptions, persistence, policy or fd passing.
 It permits 64 connections, 16 simultaneous unbound peers, and 64 pending requests
 per caller. Requests remain limited to 4 KiB and received replies/events to 64 KiB.
 Frames with descriptors are refused. Identity files must be regular, owned by the
-configured trusted owner and not group/other writable. This is an identity gate,
-not authorization; the broker does not decide which bound service may call another.
+configured trusted owner and not group/other writable. Without the flags
+`--interface-dir DIR --acl-dir DIR`, this is an identity gate, not authorization;
+the broker does not decide which bound service may call another. With both flags
+set, the broker loads the `schema = 1` interface and ACL files before binding the
+socket (failing closed on unsafe, missing, duplicate, or invalid files) and
+enforces coarse request caller ACLs and event recipient ACLs with zero payload
+parsing.
 The unauthenticated pre-hello connection flood is bounded by the connection limits.
 
 Broker errors are `identity_refused`, `id_in_use`, `bad_envelope`,
-`target_unavailable`, `fd_not_allowed`, `too_large`, `too_many_pending`, and
-`unknown_op`. Pre-hello peers are limited to 16 (64 total); each caller may hold
+`target_unavailable`, `fd_not_allowed`, `too_large`, `too_many_pending`,
+`unknown_op`, and `permission_denied`. Pre-hello peers are limited to 16 (64 total); each caller may hold
 64 pending requests. A local client can still consume those unbound slots briefly,
 so a hello flood can delay new peers by a timeout window; application isolation is
 handled separately (T826). An app hello holds its unbound slot for up to one second
@@ -111,8 +116,10 @@ verification could pass; this needs a pid wrap within about one second and is a
 residual risk shared with C1. A daemon hello also checks its uid and executable
 path at bind time only. A same-uid process can pass a connected descriptor to a
 child that subsequently execs, so executable verification is not stronger than
-the uid boundary. The broker supplies identity routing, not per-service
-authorization.
+the uid boundary. Without the flags, the broker supplies identity routing, not
+per-service authorization; with `--interface-dir DIR --acl-dir DIR`, it adds
+coarse caller/event ACLs, while per-key ACLs and live launcher authorization
+stay in the services.
 
 A broker closes connections on EOF and during process exit. It accepts idle peers;
 a frame that has started must complete within the two-second frame deadline.
@@ -122,4 +129,6 @@ The bus client treats a full inbound queue or terminal stream/protocol error as
 closed: it clears queued messages, closes the stream, and returns `Closed` on
 subsequent calls. Deliberately dropped frames are recorded in a bounded 64-entry
 broker ring; stderr reports at most eight drops per connection followed by one
-suppression notice, and drop lines include only the bound id and message id.
+suppression notice. Non-policy drop lines include only the bound id and message
+id; policy denial drop lines (`unknown_op`, `request_denied`, `event_denied`)
+also include `to` and `op` when valid ASCII (otherwise `-`).

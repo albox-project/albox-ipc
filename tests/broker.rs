@@ -1187,3 +1187,526 @@ fn connect_rejects_unexpected_broker_uid() {
     let _ = fs::remove_file(&s);
     println!("BROKER_PEER_UID_CHECK PASS");
 }
+
+struct PolicyFixture {
+    root: PathBuf,
+    socket: PathBuf,
+    ident_dir: PathBuf,
+    iface_dir: PathBuf,
+    acl_dir: PathBuf,
+}
+
+impl PolicyFixture {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("albox-policy-test-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ident_dir = root.join("identity.d");
+        let iface_dir = root.join("interfaces");
+        let acl_dir = root.join("acl.d");
+        for d in [&root, &ident_dir, &iface_dir, &acl_dir] {
+            fs::create_dir_all(d).unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let uid = unsafe { libc::getuid() };
+        let exe = std::env::current_exe().unwrap();
+        for id in [
+            "com.albox.system.test",
+            "com.albox.system.caller",
+            "com.albox.system.worker",
+            "com.albox.system.noacl",
+            DISPATCHER_ID,
+        ] {
+            identity_file(&ident_dir, id, &exe, uid);
+        }
+        let write_0644 = |path: PathBuf, body: &str| {
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        };
+        write_0644(
+            iface_dir.join("com.albox.system.test.toml"),
+            r#"
+schema = 1
+service = "com.albox.system.test"
+version = 1
+
+[requests.ping]
+[requests.admin]
+[requests.omitted]
+[requests.subscribe]
+
+[events.notice]
+subscribed_via = "subscribe"
+wrapped = false
+payload = {}
+[events.omitted_ev]
+subscribed_via = "subscribe"
+wrapped = false
+payload = {}
+"#,
+        );
+        write_0644(
+            iface_dir.join("com.albox.system.noacl.toml"),
+            r#"
+schema = 1
+service = "com.albox.system.noacl"
+version = 1
+
+[requests.hello_noacl]
+"#,
+        );
+        write_0644(
+            iface_dir.join("com.albox.system.dispatcher.toml"),
+            r#"
+schema = 1
+service = "com.albox.system.dispatcher"
+version = 1
+
+[requests.identify_pid]
+"#,
+        );
+        write_0644(
+            acl_dir.join("com.albox.system.test.toml"),
+            r#"
+schema = 1
+service = "com.albox.system.test"
+
+[requests]
+ping = ["root", "com.albox.system.*", "com.albox.app.*"]
+admin = ["com.albox.system.worker"]
+subscribe = ["com.albox.system.caller"]
+
+[events.notice]
+to = ["com.albox.system.caller"]
+"#,
+        );
+        write_0644(
+            acl_dir.join("com.albox.system.dispatcher.toml"),
+            r#"
+schema = 1
+service = "com.albox.system.dispatcher"
+
+[requests]
+identify_pid = ["com.albox.system.ipc-broker"]
+"#,
+        );
+        let socket = root.join("bus.sock");
+        Self {
+            root,
+            socket,
+            ident_dir,
+            iface_dir,
+            acl_dir,
+        }
+    }
+
+    fn config(&self, policy_on: bool) -> BrokerConfig {
+        let mut c = BrokerConfig::new(&self.socket, &self.ident_dir);
+        c.root_uid = unsafe { libc::getuid() };
+        c.trusted_owner = c.root_uid;
+        if policy_on {
+            c.interface_dir = Some(self.iface_dir.clone());
+            c.acl_dir = Some(self.acl_dir.clone());
+        }
+        c
+    }
+}
+
+impl Drop for PolicyFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn run_policy_traffic(socket: &std::path::Path, policy_on: bool) -> Vec<String> {
+    let mut root = connect(socket, "root", Duration::from_secs(1)).unwrap();
+    let mut caller = connect(socket, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
+    let mut worker = connect(socket, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let mut target = connect(socket, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+
+    // Allowed request when both on and off: root -> test.ping
+    let target_thread = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline {
+            match target.recv(Duration::from_millis(100)) {
+                Ok(m) if m.kind == Kind::Request => {
+                    seen.push(format!("req:{}:{}", m.from.as_deref().unwrap_or(""), m.op));
+                    target.reply(&m, json!({"ok":true})).unwrap();
+                }
+                Ok(m) if m.kind == Kind::Event => {
+                    seen.push(format!("ev:{}:{}", m.from.as_deref().unwrap_or(""), m.op));
+                }
+                Err(Error::Timeout) => {
+                    if !policy_on && seen.len() >= 3 {
+                        break;
+                    }
+                    if policy_on && seen.len() >= 2 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        // Emit one allowed event (to caller) and one denied event (to worker)
+        target
+            .send_event("com.albox.system.caller", "notice", json!({"n":1}))
+            .unwrap();
+        target
+            .send_event("com.albox.system.worker", "notice", json!({"n":2}))
+            .unwrap();
+        target
+            .send_event("com.albox.system.caller", "omitted_ev", json!({"n":3}))
+            .unwrap();
+        seen
+    });
+
+    // Allowed: root -> test.ping
+    let r = root
+        .request("com.albox.system.test", "ping", json!({}), Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(r.payload, json!({"ok":true}));
+
+    // Allowed: worker -> test.admin
+    let r = worker
+        .request("com.albox.system.test", "admin", json!({}), Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(r.payload, json!({"ok":true}));
+
+    // Undeclared caller: caller -> test.admin
+    let res_caller = caller.request("com.albox.system.test", "admin", json!({}), Duration::from_secs(1));
+    // Undeclared op: caller -> test.bogus
+    let res_op = caller.request("com.albox.system.test", "bogus", json!({}), Duration::from_secs(1));
+    // Omitted op: caller -> test.omitted
+    let res_omitted = caller.request("com.albox.system.test", "omitted", json!({}), Duration::from_secs(1));
+
+    let seen = target_thread.join().unwrap();
+
+    if policy_on {
+        assert!(matches!(res_caller, Err(Error::Remote { ref code, .. }) if code == "permission_denied"), "{res_caller:?}");
+        assert!(matches!(res_op, Err(Error::Remote { ref code, .. }) if code == "unknown_op"), "{res_op:?}");
+        assert!(matches!(res_omitted, Err(Error::Remote { ref code, .. }) if code == "permission_denied"), "{res_omitted:?}");
+        // caller receives allowed notice
+        let ev = caller.recv(Duration::from_secs(1)).unwrap();
+        assert_eq!(ev.op, "notice");
+        // caller does NOT receive omitted_ev
+        assert!(matches!(caller.recv(Duration::from_millis(150)), Err(Error::Timeout)));
+        // worker does NOT receive notice
+        assert!(matches!(worker.recv(Duration::from_millis(150)), Err(Error::Timeout)));
+    } else {
+        assert!(res_caller.is_ok(), "{res_caller:?}");
+        assert!(res_op.is_ok(), "{res_op:?}");
+        assert!(res_omitted.is_ok(), "{res_omitted:?}");
+        // caller receives both notice and omitted_ev
+        let ev1 = caller.recv(Duration::from_secs(1)).unwrap();
+        let ev2 = caller.recv(Duration::from_secs(1)).unwrap();
+        assert_eq!(ev1.op, "notice");
+        assert_eq!(ev2.op, "omitted_ev");
+        // worker receives notice
+        let evw = worker.recv(Duration::from_secs(1)).unwrap();
+        assert_eq!(evw.op, "notice");
+    }
+    seen
+}
+
+#[test]
+fn policy_on_and_off_same_traffic() {
+    let fx_off = PolicyFixture::new("traffic-off");
+    let b_off = Broker::start(fx_off.config(false)).unwrap();
+    assert!(b_off.policy_stats().is_none());
+    let _seen_off = run_policy_traffic(&fx_off.socket, false);
+    b_off.shutdown();
+
+    let fx_on = PolicyFixture::new("traffic-on");
+    let b_on = Broker::start(fx_on.config(true)).unwrap();
+    let stats = b_on.policy_stats().unwrap();
+    assert_eq!(stats.interfaces, 3);
+    assert_eq!(stats.acl_files, 2);
+    // omitted + omitted_ev on test, hello_noacl on noacl
+    assert_eq!(stats.denied_ops, 3);
+    let _seen_on = run_policy_traffic(&fx_on.socket, true);
+
+    let notes = b_on.drop_notes();
+    assert!(notes.iter().any(|n| n.contains("albox-ipc-broker: drop request_denied") && n.contains("to=com.albox.system.test op=admin")));
+    assert!(notes.iter().any(|n| n.contains("albox-ipc-broker: drop unknown_op") && n.contains("to=com.albox.system.test op=bogus")));
+    assert!(notes.iter().any(|n| n.contains("albox-ipc-broker: drop event_denied") && n.contains("to=com.albox.system.worker op=notice")));
+
+    // Peer identify_pid is refused; invalid op/to log as "-"
+    let mut caller = connect(&fx_on.socket, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
+    let err = caller
+        .request(DISPATCHER_ID, "identify_pid", json!({"pid": 1}), Duration::from_secs(1))
+        .unwrap_err();
+    assert!(matches!(err, Error::Remote { ref code, .. } if code == "permission_denied"));
+
+    let err_noacl_decl = caller
+        .request("com.albox.system.noacl", "hello_noacl", json!({}), Duration::from_secs(1))
+        .unwrap_err();
+    assert!(matches!(err_noacl_decl, Error::Remote { ref code, .. } if code == "permission_denied"));
+
+    let err_noacl_unk = caller
+        .request("com.albox.system.noacl", "nope", json!({}), Duration::from_secs(1))
+        .unwrap_err();
+    assert!(matches!(err_noacl_unk, Error::Remote { ref code, .. } if code == "unknown_op"));
+
+    let err_unlisted = caller
+        .request("BAD TO", "BAD OP", json!({}), Duration::from_secs(1))
+        .unwrap_err();
+    assert!(matches!(err_unlisted, Error::Remote { ref code, .. } if code == "permission_denied"));
+    assert!(b_on.drop_notes().iter().any(|n| n.contains("to=- op=-")));
+
+    // verify_app() identify_pid works with policy on, and com.albox.app.* matches it
+    let mut dispatcher = connect(&fx_on.socket, DISPATCHER_ID, Duration::from_secs(1)).unwrap();
+    let my_pid = std::process::id() as i32;
+    let stat = fs::read_to_string(format!("/proc/{my_pid}/stat")).unwrap();
+    let start_time: u64 = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let disp_thread = std::thread::spawn(move || {
+        let req = dispatcher.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(req.from.as_deref(), Some(BROKER_ID));
+        assert_eq!(req.op, "identify_pid");
+        dispatcher
+            .reply(&req, json!({"app_id": "com.albox.app.demo", "start_time": start_time}))
+            .unwrap();
+    });
+    let mut app = connect(&fx_on.socket, "com.albox.app.demo", Duration::from_secs(2)).unwrap();
+    disp_thread.join().unwrap();
+    // app is allowed on ping (com.albox.app.*) and refused on admin (worker only)
+    let mut target = connect(&fx_on.socket, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let t_thread = std::thread::spawn(move || {
+        let req = target.recv(Duration::from_secs(1)).unwrap();
+        assert_eq!(req.from.as_deref(), Some("com.albox.app.demo"));
+        target.reply(&req, json!({"ok": "app"})).unwrap();
+    });
+    let app_reply = app
+        .request("com.albox.system.test", "ping", json!({}), Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(app_reply.payload, json!({"ok": "app"}));
+    t_thread.join().unwrap();
+    let app_denied = app
+        .request("com.albox.system.test", "admin", json!({}), Duration::from_secs(1))
+        .unwrap_err();
+    assert!(matches!(app_denied, Error::Remote { ref code, .. } if code == "permission_denied"));
+    drop(app);
+
+    // 65 denied requests do not consume pending slots
+    for _ in 0..65 {
+        let e = caller
+            .request("com.albox.system.test", "admin", json!({}), Duration::from_secs(1))
+            .unwrap_err();
+        assert!(matches!(e, Error::Remote { ref code, .. } if code == "permission_denied"));
+    }
+    assert_eq!(b_on.pending_len(), 0);
+    drop(caller);
+    b_on.shutdown();
+
+    // Empty valid dirs succeed with 0/0/0
+    let fx_empty = PolicyFixture::new("empty");
+    for ent in fs::read_dir(&fx_empty.iface_dir).unwrap() {
+        fs::remove_file(ent.unwrap().path()).unwrap();
+    }
+    for ent in fs::read_dir(&fx_empty.acl_dir).unwrap() {
+        fs::remove_file(ent.unwrap().path()).unwrap();
+    }
+    let b_empty = Broker::start(fx_empty.config(true)).unwrap();
+    let estats = b_empty.policy_stats().unwrap();
+    assert_eq!(estats.interfaces, 0);
+    assert_eq!(estats.acl_files, 0);
+    assert_eq!(estats.denied_ops, 0);
+    b_empty.shutdown();
+}
+
+#[test]
+fn policy_load_fails_closed() {
+    // Positive control
+    let ok_fx = PolicyFixture::new("fc-ok");
+    let b = Broker::start(ok_fx.config(true)).unwrap();
+    b.shutdown();
+
+    let check_fails = |tag: &str, needle: &str, mutate: fn(&mut PolicyFixture, &mut BrokerConfig)| {
+        let mut fx = PolicyFixture::new(tag);
+        let mut cfg = fx.config(true);
+        mutate(&mut fx, &mut cfg);
+        let err = match Broker::start(cfg) {
+            Ok(b) => {
+                b.shutdown();
+                panic!("{tag}: expected failure containing {needle:?}, but started");
+            }
+            Err(e) => e,
+        };
+        assert!(!fx.socket.exists(), "{tag}: socket must not be created on failure");
+        let msg = err.to_string();
+        assert!(msg.contains(needle), "{tag}: error {msg:?} missing {needle:?}");
+    };
+
+    check_fails("fc-half-iface", "both be set", |_, c| {
+        c.acl_dir = None;
+    });
+    check_fails("fc-half-acl", "both be set", |_, c| {
+        c.interface_dir = None;
+    });
+    check_fails("fc-missing-dir", "interface dir", |fx, c| {
+        c.interface_dir = Some(fx.root.join("missing"));
+    });
+    check_fails("fc-symlink-dir", "symlink", |fx, c| {
+        let link = fx.root.join("iface-link");
+        std::os::unix::fs::symlink(&fx.iface_dir, &link).unwrap();
+        c.interface_dir = Some(link);
+    });
+    check_fails("fc-writable-parent", "writable", |fx, _| {
+        fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o777)).unwrap();
+    });
+    check_fails("fc-writable-dir", "writable", |fx, _| {
+        fs::set_permissions(&fx.iface_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    });
+    check_fails("fc-symlink-file", "symlink", |fx, _| {
+        let target = fx.iface_dir.join("com.albox.system.test.toml");
+        std::os::unix::fs::symlink(&target, fx.iface_dir.join("com.albox.system.link.toml")).unwrap();
+    });
+    check_fails("fc-non-toml", "non-.toml", |fx, _| {
+        let p = fx.iface_dir.join("README.txt");
+        fs::write(&p, "hi").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    });
+    check_fails("fc-writable-file", "unsafe", |fx, _| {
+        fs::set_permissions(
+            fx.iface_dir.join("com.albox.system.test.toml"),
+            fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+    });
+    check_fails("fc-wrong-owner", "owner uid", |_, c| {
+        c.trusted_owner = c.trusted_owner.wrapping_add(1);
+    });
+    check_fails("fc-bad-toml", "interface", |fx, _| {
+        let p = fx.iface_dir.join("com.albox.system.test.toml");
+        fs::write(&p, "not = [valid toml").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    });
+    check_fails("fc-unknown-field", "unknown field", |fx, _| {
+        let p = fx.iface_dir.join("com.albox.system.test.toml");
+        fs::write(
+            &p,
+            "schema = 1\nservice = \"com.albox.system.test\"\nversion = 1\nextra = true\n[requests.ping]\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    });
+    check_fails("fc-bad-schema", "schema", |fx, _| {
+        let p = fx.iface_dir.join("com.albox.system.test.toml");
+        fs::write(
+            &p,
+            "schema = 2\nservice = \"com.albox.system.test\"\nversion = 1\n[requests.ping]\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    });
+    check_fails("fc-stem-mismatch", "com.albox.system.test", |fx, _| {
+        let p = fx.iface_dir.join("com.albox.system.test.toml");
+        fs::write(
+            &p,
+            "schema = 1\nservice = \"com.albox.system.other\"\nversion = 1\n[requests.ping]\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    });
+    check_fails("fc-acl-unbound", "unbound", |fx, _| {
+        let p = fx.acl_dir.join("com.albox.system.test.toml");
+        fs::write(
+            &p,
+            "schema = 1\nservice = \"com.albox.system.test\"\n[requests]\nping = [\"unbound\"]\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    });
+    check_fails("fc-acl-unknown-service", "no loaded interface", |fx, _| {
+        let p = fx.acl_dir.join("com.albox.system.ghost.toml");
+        fs::write(
+            &p,
+            "schema = 1\nservice = \"com.albox.system.ghost\"\n[requests]\nping = [\"root\"]\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    });
+    check_fails("fc-acl-broker", BROKER_ID, |fx, _| {
+        let p = fx.acl_dir.join("com.albox.system.ipc-broker.toml");
+        fs::write(
+            &p,
+            "schema = 1\nservice = \"com.albox.system.ipc-broker\"\n[requests]\nhello = [\"any\"]\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    });
+    check_fails("fc-dup-iface", "duplicate interface", |fx, _| {
+        let src = fx.iface_dir.join("com.albox.system.test.toml");
+        let dup = fx.iface_dir.join("com.albox.system.test.interface.toml");
+        fs::copy(&src, &dup).unwrap();
+        fs::set_permissions(&dup, fs::Permissions::from_mode(0o644)).unwrap();
+    });
+    check_fails("fc-dup-acl", "duplicate acl", |fx, _| {
+        let src = fx.acl_dir.join("com.albox.system.test.toml");
+        let dup = fx.acl_dir.join("com.albox.system.test.acl.toml");
+        fs::copy(&src, &dup).unwrap();
+        fs::set_permissions(&dup, fs::Permissions::from_mode(0o644)).unwrap();
+    });
+    check_fails("fc-setuid-file", "unsafe", |fx, _| {
+        fs::set_permissions(
+            fx.iface_dir.join("com.albox.system.test.toml"),
+            fs::Permissions::from_mode(0o4644),
+        )
+        .unwrap();
+    });
+    check_fails("fc-subdir-in-dir", "must be a regular file", |fx, _| {
+        let sub = fx.iface_dir.join("nested");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    check_fails("fc-bad-acl-stem", "not a valid service id", |fx, _| {
+        let p = fx.acl_dir.join("bad-name.acl.toml");
+        fs::write(&p, "schema = 1\nservice = \"com.albox.system.test\"\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    });
+}
+
+#[test]
+fn cli_policy_flags_validation() {
+    let bin = env!("CARGO_BIN_EXE_albox-ipc-broker");
+    let fx = PolicyFixture::new("cli");
+
+    let run = |args: &[&str]| std::process::Command::new(bin).args(args).output().unwrap();
+    let s = fx.socket.to_str().unwrap();
+    let id = fx.ident_dir.to_str().unwrap();
+    let iface = fx.iface_dir.to_str().unwrap();
+    let acl = fx.acl_dir.to_str().unwrap();
+
+    for bad in [
+        vec!["--socket", s, "--identity-dir", id, "--interface-dir", iface],
+        vec!["--socket", s, "--identity-dir", id, "--acl-dir", acl],
+        vec!["--socket", s, "--identity-dir", id, "--interface-dir"],
+        vec!["--socket", s, "--identity-dir", id, "--acl-dir"],
+    ] {
+        let out = run(&bad);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {out:?}");
+        assert!(!fx.socket.exists());
+    }
+
+    let missing = fx.root.join("missing");
+    let out = run(&[
+        "--socket",
+        s,
+        "--identity-dir",
+        id,
+        "--interface-dir",
+        missing.to_str().unwrap(),
+        "--acl-dir",
+        acl,
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!fx.socket.exists());
+}

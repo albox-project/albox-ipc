@@ -1,6 +1,6 @@
 # Albox IPC interface and ACL file formats
 
-> Status: no broker version loads or enforces these files yet. See `docs/protocol.md` for current broker behaviour.
+> Status: `albox-ipc-broker` loads and enforces these files when started with `--interface-dir DIR --acl-dir DIR` (default off; image integration is still planned). See `docs/protocol.md` for current broker behaviour.
 
 This document specifies the `schema = 1` TOML declaration files for Albox IPC bus services:
 
@@ -56,7 +56,7 @@ Interface files are TOML 1.0 documents parsed with `#[serde(deny_unknown_fields)
 | `summary` | `string` | no | Short description of the request. |
 | `auth_note` | `string` | no | Documents dynamic service-side checks only; never enforces policy. |
 | `strict_request` | `bool` | no | Default `false`. Set `true` when the service rejects unknown request payload fields; `false` when it ignores them. Affects compatibility rules below. |
-| `errors` | `string[]` | no | Default `[]`. Service-specific error codes, each matching `[a-z][a-z0-9_]*` with no consecutive underscores `__`. Broker-level errors (`identity_refused`, `id_in_use`, `bad_envelope`, `target_unavailable`, `fd_not_allowed`, `too_large`, `too_many_pending`, `unknown_op`) are defined once in `docs/protocol.md`. |
+| `errors` | `string[]` | no | Default `[]`. Service-specific error codes, each matching `[a-z][a-z0-9_]*` with no consecutive underscores `__`. Broker-level errors (`identity_refused`, `id_in_use`, `bad_envelope`, `target_unavailable`, `fd_not_allowed`, `too_large`, `too_many_pending`, `unknown_op`, `permission_denied`) are defined once in `docs/protocol.md`. |
 | `payload` | table | no | Map of field name to field descriptor (default empty). |
 | `reply` | table | no | Map of field name to field descriptor (default empty). |
 
@@ -92,7 +92,7 @@ Additional codegen/schema constraints:
 
 ### Receiver rule
 
-The broker has no broadcast or subscription registry: services maintain subscriber lists and emit point-to-point `Kind::Event` messages. Until broker enforcement is enabled, the broker relays `Kind::Event` from any bound peer without checking `op` or sender authorization. Clients **MUST** verify that `message.from` equals the declaring service.
+The broker has no broadcast or subscription registry: services maintain subscriber lists and emit point-to-point `Kind::Event` messages. Without `--interface-dir`/`--acl-dir`, the broker relays `Kind::Event` from any bound peer without checking `op` or sender authorization; when the flags are enabled, the broker checks that `from` declares the event and `acl[from].events[op].to` matches `to`. Clients **MUST** verify that `message.from` equals the declaring service.
 
 ## ACL file schema (`schema = 1`)
 
@@ -109,7 +109,7 @@ ACL files are TOML 1.0 documents parsed with `#[serde(deny_unknown_fields)]`.
 | `[requests]` | table | no | Maps `<op>` (`[a-z][a-z0-9_]*`, no `__`, 1–64 bytes) to a non-empty, deduplicated array of caller patterns (default empty). |
 | `[events]` | table | no | Maps `<op>` (`[a-z][a-z0-9_]*`, no `__`, 1–64 bytes) to `{ to = [...] }`, a non-empty, deduplicated array of recipient patterns (default empty). The sender `from` is implicitly the file's `service`. |
 
-Default-deny is the planned fixed broker enforcement behaviour: there is **no `default` key** in TOML. Omitting a declared request or event from `.acl.toml` is valid and denies it once enforcement is enabled.
+Default-deny is the fixed broker enforcement behaviour when `--interface-dir` and `--acl-dir` are set: there is **no `default` key** in TOML. Omitting a declared request or event from `.acl.toml` is valid and denies it at runtime.
 
 ### Pattern grammar
 
@@ -123,7 +123,7 @@ Patterns are checked with plain ASCII rules (no regular expressions, and **no `"
 
 ### Dangling operation grants
 
-An `<op>` present in `.acl.toml` but absent from the corresponding `.interface.toml` is a dangling grant. Under the planned loader, the broker warns and ignores it at runtime, while the image build fails during rootfs cross-reference checking.
+An `<op>` present in `.acl.toml` but absent from the corresponding `.interface.toml` is a dangling grant. The broker loader warns and ignores it at runtime, while the image build fails during rootfs cross-reference checking.
 
 ### Layer responsibilities
 
@@ -211,8 +211,8 @@ Three independent versions apply:
 - **ACL edits** do not bump interface `version` because access policy lives in a separate file.
 - **Transitions:** breaking changes land as a coordinated image update with `version` bumped. When a backwards-compatible transition across releases is needed instead, add a new op name (leaving the old op untouched and `version` unchanged) and remove the old op in a later breaking `version` bump.
 
-## Planned consumers
+## Consumers
 
 - Service crates validate and generate Rust bindings using `albox-ipc-codegen` (`pub mod schema` and `build.rs`).
-- Planned broker enforcement adds `--interface-dir DIR --acl-dir DIR` (both or neither, strict `O_NOFOLLOW`/owner/mode checks, fail closed on missing, unsafe, or unparseable files, bad patterns, or unknown service ids; warn-and-ignore on unknown op names).
+- `albox-ipc-broker` accepts `--interface-dir DIR --acl-dir DIR` (both or neither, strict `O_NOFOLLOW`/owner/mode checks, fail closed on missing, unsafe, or unparseable files, bad patterns, or unknown service ids; warn-and-ignore on unknown op names).
 - Planned image integration installs both directory trees and checks cross-references with Python `tomllib` at rootfs build time.

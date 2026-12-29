@@ -11,6 +11,7 @@ mod fd;
 mod frame;
 mod message;
 mod peer;
+mod policy;
 mod server;
 mod subscription;
 

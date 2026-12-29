@@ -1,3 +1,5 @@
+use crate::policy::{load_policy, Policy, RequestDeny};
+pub use crate::policy::PolicyStats;
 use crate::{
     peer_credentials, recv_message, send_message, Deadline, Error, Kind, Message, PeerCred, Result,
     MAX_REPLY_LEN, MAX_REQUEST_LEN,
@@ -43,6 +45,8 @@ impl BrokerOp {
 pub struct BrokerConfig {
     pub socket: PathBuf,
     pub identity_dir: PathBuf,
+    pub interface_dir: Option<PathBuf>,
+    pub acl_dir: Option<PathBuf>,
     pub root_uid: u32,
     pub trusted_owner: u32,
     pub hello_timeout: Duration,
@@ -57,6 +61,8 @@ impl BrokerConfig {
         Self {
             socket: socket.into(),
             identity_dir: identity_dir.into(),
+            interface_dir: None,
+            acl_dir: None,
             root_uid: 0,
             trusted_owner: 0,
             hello_timeout: Duration::from_secs(2),
@@ -101,6 +107,7 @@ struct State {
     next: AtomicU64,
     stop: AtomicBool,
     drop_notes: Mutex<VecDeque<String>>,
+    policy: Option<Policy>,
 }
 pub struct Broker {
     state: Arc<State>,
@@ -167,7 +174,7 @@ pub fn app_answer_matches(claim: &str, before: u64, after: Option<u64>, answer: 
         && after == Some(before)
 }
 
-fn valid_app_id(id: &str) -> bool {
+pub(crate) fn valid_app_id(id: &str) -> bool {
     let Some(name) = id.strip_prefix("com.albox.app.") else {
         return false;
     };
@@ -247,6 +254,21 @@ pub fn prepare_socket_path(path: impl AsRef<Path>) -> Result<()> {
 }
 impl Broker {
     pub fn start(cfg: BrokerConfig) -> Result<Self> {
+        let policy = match (&cfg.interface_dir, &cfg.acl_dir) {
+            (None, None) => None,
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(Error::Malformed(
+                    "interface_dir and acl_dir must both be set or both omitted".into(),
+                ));
+            }
+            (Some(iface_dir), Some(acl_dir)) => {
+                let (policy, warnings) = load_policy(iface_dir, acl_dir, cfg.trusted_owner)?;
+                for w in warnings {
+                    eprintln!("{w}");
+                }
+                Some(policy)
+            }
+        };
         let listener = UnixListener::bind(&cfg.socket)?;
         let _ = fs::set_permissions(&cfg.socket, fs::Permissions::from_mode(0o666));
         let state = Arc::new(State {
@@ -256,6 +278,7 @@ impl Broker {
             next: AtomicU64::new(1),
             stop: AtomicBool::new(false),
             drop_notes: Mutex::new(VecDeque::with_capacity(64)),
+            policy,
         });
         let ids = load_identities(&cfg.identity_dir, cfg.trusted_owner);
         let s = state.clone();
@@ -321,6 +344,9 @@ impl Broker {
     pub fn pending_len(&self) -> usize {
         self.state.pending.lock().unwrap().len()
     }
+    pub fn policy_stats(&self) -> Option<PolicyStats> {
+        self.state.policy.as_ref().map(Policy::stats)
+    }
     #[doc(hidden)]
     pub fn drop_notes(&self) -> Vec<String> {
         self.state
@@ -361,14 +387,13 @@ fn error(id: u64, op: &str, code: &str, msg: &str) -> Message {
     message.from = Some(BROKER_ID.to_owned());
     message
 }
-fn drop_note(state: &State, peer: &Peer, reason: &str, msg_id: u64) {
+fn emit_drop_note(state: &State, peer: &Peer, line: String) {
     let id = peer
         .id
         .lock()
         .unwrap()
         .clone()
         .unwrap_or_else(|| "unbound".to_owned());
-    let line = format!("albox-ipc-broker: drop {reason} from={id} id={msg_id}");
     {
         let mut notes = state.drop_notes.lock().unwrap();
         if notes.len() == 64 {
@@ -383,6 +408,46 @@ fn drop_note(state: &State, peer: &Peer, reason: &str, msg_id: u64) {
         }
         _ => {}
     }
+}
+fn drop_note(state: &State, peer: &Peer, reason: &str, msg_id: u64) {
+    let id = peer
+        .id
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| "unbound".to_owned());
+    let line = format!("albox-ipc-broker: drop {reason} from={id} id={msg_id}");
+    emit_drop_note(state, peer, line);
+}
+fn drop_policy_note(
+    state: &State,
+    peer: &Peer,
+    reason: &str,
+    msg_id: u64,
+    to: &str,
+    op: &str,
+) {
+    let id = peer
+        .id
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| "unbound".to_owned());
+    let safe_to = if to == ROOT_ID
+        || albox_ipc_codegen::schema::is_valid_service_id(to)
+        || valid_app_id(to)
+    {
+        to
+    } else {
+        "-"
+    };
+    let safe_op = if albox_ipc_codegen::schema::is_valid_op_or_code(op, Some(64)) {
+        op
+    } else {
+        "-"
+    };
+    let line = format!("albox-ipc-broker: drop {reason} from={id} to={safe_to} op={safe_op} id={msg_id}");
+    emit_drop_note(state, peer, line);
 }
 fn connection(
     peer: Arc<Peer>,
@@ -547,6 +612,31 @@ fn connection(
                     );
                     continue;
                 }
+                if let Some(policy) = &state.policy {
+                    match policy.check_request(&myid, &to, &m.op) {
+                        Ok(()) => {}
+                        Err(RequestDeny::UnknownOp) => {
+                            drop_policy_note(&state, &peer, "unknown_op", m.id, &to, &m.op);
+                            let _ = send(
+                                &peer,
+                                error(m.id, &m.op, "unknown_op", "unknown operation"),
+                                MAX_REPLY_LEN,
+                                cfg.write_timeout,
+                            );
+                            continue;
+                        }
+                        Err(RequestDeny::PermissionDenied) => {
+                            drop_policy_note(&state, &peer, "request_denied", m.id, &to, &m.op);
+                            let _ = send(
+                                &peer,
+                                error(m.id, &m.op, "permission_denied", "caller not allowed"),
+                                MAX_REPLY_LEN,
+                                cfg.write_timeout,
+                            );
+                            continue;
+                        }
+                    }
+                }
                 let target = state.ids.lock().unwrap().get(&to).cloned();
                 let Some(target) = target else {
                     let _ = send(
@@ -643,13 +733,14 @@ fn connection(
                     drop_note(&state, &peer, "event_without_to", m.id);
                     continue;
                 }
-                if let Some(t) = state
-                    .ids
-                    .lock()
-                    .unwrap()
-                    .get(m.to.as_ref().unwrap())
-                    .cloned()
-                {
+                let to = m.to.as_ref().unwrap();
+                if let Some(policy) = &state.policy {
+                    if !policy.event_allowed(&myid, &m.op, to) {
+                        drop_policy_note(&state, &peer, "event_denied", m.id, to, &m.op);
+                        continue;
+                    }
+                }
+                if let Some(t) = state.ids.lock().unwrap().get(to).cloned() {
                     let mut out = m;
                     out.from = Some(myid);
                     if send(&t, out, MAX_REPLY_LEN, cfg.write_timeout).is_err() {
@@ -745,6 +836,7 @@ mod tests {
             next: AtomicU64::new(1),
             stop: AtomicBool::new(false),
             drop_notes: Mutex::new(VecDeque::new()),
+            policy: None,
         });
         (state, peer, far_end)
     }
