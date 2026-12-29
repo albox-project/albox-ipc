@@ -127,10 +127,12 @@ a frame that has started must complete within the two-second frame deadline.
 
 
 The bus client treats a full inbound queue or terminal stream/protocol error as
-closed: it clears queued messages, closes the stream, and returns `Closed` on
-subsequent calls. An idle `recv` timeout and `Error::Remote` (such as
-`target_unavailable`) leave the stream open; EOF, I/O errors, malformed frames,
-mid-frame timeouts, and inbound queue saturation close it.
+closed: it clears queued messages and any buffered partial frame, closes the
+stream, and returns `Closed` on subsequent calls. Any `recv` timeout (idle or
+mid-frame) and `Error::Remote` (such as `target_unavailable`) leave the stream
+open; partial frame bytes and any attached fd are preserved for the next read,
+so one frame may span several `recv` calls (each with its own deadline). EOF,
+I/O errors, malformed frames, and inbound queue saturation close the stream.
 
 `ReconnectingBus` wraps a single-connection `BusClient` for callers that need
 non-blocking reconnect with bounded exponential backoff (`ReconnectPolicy`).

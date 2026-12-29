@@ -47,6 +47,7 @@ fn try_connect_once(
             id: id.to_owned(),
             next: 2,
             inbound: VecDeque::new(),
+            reader: crate::frame::FrameReader::default(),
             closed: false,
         }),
         Kind::Reply => Err(ConnectFailure::Retry(Error::IdMismatch {
@@ -291,6 +292,7 @@ pub struct BusClient {
     id: String,
     next: u64,
     inbound: VecDeque<Message>,
+    reader: crate::frame::FrameReader,
     closed: bool,
 }
 impl BusClient {
@@ -384,8 +386,10 @@ impl BusClient {
                 return Err(error.into());
             }
         }
-        match recv_message(&self.stream, MAX_REPLY_LEN, deadline) {
+        match crate::frame::recv_message_with(&mut self.reader, &self.stream, MAX_REPLY_LEN, deadline)
+        {
             Ok(got) => Ok(got.message),
+            Err(Error::Timeout) => Err(Error::Timeout),
             Err(error) => {
                 self.close();
                 Err(error)
@@ -402,6 +406,7 @@ impl BusClient {
     fn close(&mut self) {
         self.closed = true;
         self.inbound.clear();
+        self.reader.clear();
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
     fn send(&mut self, message: Message, max: usize) -> Result<()> {
@@ -494,25 +499,91 @@ mod tests {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
+    fn encode_frame(msg: &Message) -> Vec<u8> {
+        let body = crate::encode(msg).unwrap();
+        let mut frame = Vec::with_capacity(4 + body.len());
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&body);
+        frame
+    }
+
     #[test]
-    fn partial_frame_timeout_makes_client_terminal() {
+    fn partial_frame_timeout_resumes_on_same_connection() {
         let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
         let mut client = BusClient {
             stream: client_stream,
             id: "test".into(),
             next: 1,
             inbound: VecDeque::new(),
+            reader: crate::frame::FrameReader::default(),
             closed: false,
         };
-        server_stream.write_all(&[20, 0]).unwrap();
+        let msg = Message::new(Kind::Event, 0, "ping", json!({"n": 1})).with_to("test");
+        let frame = encode_frame(&msg);
+
+        // Split mid-prefix.
+        server_stream.write_all(&frame[..2]).unwrap();
         assert!(matches!(
             client.recv(Duration::from_millis(50)),
             Err(Error::Timeout)
         ));
+        assert!(!client.closed);
+        server_stream.write_all(&frame[2..]).unwrap();
+        let got = client.recv(Duration::from_millis(500)).unwrap();
+        assert_eq!(got, msg);
+        assert!(!client.closed);
+
+        // Split mid-body.
+        let msg2 = Message::new(Kind::Event, 0, "pong", json!({"n": 2})).with_to("test");
+        let frame2 = encode_frame(&msg2);
+        server_stream.write_all(&frame2[..10]).unwrap();
         assert!(matches!(
             client.recv(Duration::from_millis(50)),
-            Err(Error::Closed)
+            Err(Error::Timeout)
         ));
+        assert!(!client.closed);
+        server_stream.write_all(&frame2[10..]).unwrap();
+        let got2 = client.recv(Duration::from_millis(500)).unwrap();
+        assert_eq!(got2, msg2);
+        assert!(!client.closed);
+
+        // Follow-up frame stays aligned on the same connection.
+        let msg3 = Message::new(Kind::Event, 0, "done", json!({"n": 3})).with_to("test");
+        let frame3 = encode_frame(&msg3);
+        server_stream.write_all(&frame3).unwrap();
+        let got3 = client.recv(Duration::from_millis(500)).unwrap();
+        assert_eq!(got3, msg3);
+        assert!(!client.closed);
+    }
+
+    #[test]
+    fn partial_frame_preserves_fd_across_timeout() {
+        use std::os::fd::AsFd;
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let (fd_a, _fd_b) = UnixStream::pair().unwrap();
+        let mut client = BusClient {
+            stream: client_stream,
+            id: "test".into(),
+            next: 1,
+            inbound: VecDeque::new(),
+            reader: crate::frame::FrameReader::default(),
+            closed: false,
+        };
+        let mut msg = Message::new(Kind::Event, 0, "with_fd", json!({"ok": true})).with_to("test");
+        msg.fd = true;
+        let frame = encode_frame(&msg);
+
+        crate::fd::send(&server_stream, &frame[..1], Some(fd_a.as_fd())).unwrap();
+        assert!(matches!(
+            client.recv(Duration::from_millis(50)),
+            Err(Error::Timeout)
+        ));
+        assert!(!client.closed);
+
+        server_stream.write_all(&frame[1..]).unwrap();
+        let got = client.recv(Duration::from_millis(500)).unwrap();
+        assert_eq!(got, msg);
+        assert!(!client.closed);
     }
 
     #[test]
@@ -523,6 +594,7 @@ mod tests {
             id: "test".into(),
             next: 1,
             inbound: VecDeque::new(),
+            reader: crate::frame::FrameReader::default(),
             closed: false,
         };
         let server = std::thread::spawn(move || {
@@ -629,6 +701,7 @@ mod tests {
             id: "test".into(),
             next: 1,
             inbound: VecDeque::new(),
+            reader: crate::frame::FrameReader::default(),
             closed: false,
         };
         assert!(matches!(
@@ -636,10 +709,18 @@ mod tests {
             Err(Error::Timeout)
         ));
         assert!(!client.closed);
-        server_stream.write_all(&[10, 0]).unwrap();
+        let msg = Message::new(Kind::Event, 0, "ev", json!({})).with_to("test");
+        let frame = encode_frame(&msg);
+        server_stream.write_all(&frame[..2]).unwrap();
         assert!(matches!(
             client.recv(Duration::from_millis(30)),
             Err(Error::Timeout)
+        ));
+        assert!(!client.closed);
+        drop(server_stream);
+        assert!(matches!(
+            client.recv(Duration::from_millis(100)),
+            Err(Error::Truncated)
         ));
         assert!(client.closed);
 
@@ -649,6 +730,7 @@ mod tests {
             id: "test".into(),
             next: 1,
             inbound: VecDeque::new(),
+            reader: crate::frame::FrameReader::default(),
             closed: false,
         };
         let mut bus = ReconnectingBus::new("/nonexistent", "test", 0, ReconnectPolicy::default());
@@ -659,10 +741,23 @@ mod tests {
             Err(Error::Timeout)
         ));
         assert!(bus.is_connected());
-        ss.write_all(&[10, 0]).unwrap();
+        ss.write_all(&frame[..2]).unwrap();
         assert!(matches!(
             bus.recv(Duration::from_millis(30)),
             Err(Error::Timeout)
+        ));
+        assert!(bus.is_connected());
+        assert_eq!(bus.generation(), 1);
+        ss.write_all(&frame[2..]).unwrap();
+        let (gen, got) = bus.recv(Duration::from_millis(500)).unwrap();
+        assert_eq!(gen, 1);
+        assert_eq!(got, msg);
+        assert!(bus.is_connected());
+        assert_eq!(bus.generation(), 1);
+        drop(ss);
+        assert!(matches!(
+            bus.recv(Duration::from_millis(100)),
+            Err(Error::Closed)
         ));
         assert!(!bus.is_connected());
     }
