@@ -1710,3 +1710,127 @@ fn cli_policy_flags_validation() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(!fx.socket.exists());
 }
+
+fn write_uid_file(path: &std::path::Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+fn uid_temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "albox-ipc-broker-uid-{label}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn read_broker_uid_accepts_valid_files() {
+    assert_eq!(
+        albox_ipc::broker::BROKER_UID_FILE,
+        "/etc/albox-ipc-broker/broker-uid"
+    );
+    let dir = uid_temp_dir("valid");
+    let me = unsafe { libc::geteuid() };
+    let max = u32::MAX.to_string();
+
+    for (name, content, expected) in [
+        ("plain", "12345".as_bytes(), 12345u32),
+        ("newline", b"12345\n", 12345),
+        ("zero", b"0", 0),
+        ("max", max.as_bytes(), u32::MAX),
+    ] {
+        let path = dir.join(name);
+        write_uid_file(&path, content);
+        assert_eq!(albox_ipc::broker::read_broker_uid(&path, me).unwrap(), expected);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_broker_uid_rejects_missing_symlink_dir_fifo_owner_and_mode() {
+    let dir = uid_temp_dir("reject-meta");
+    let me = unsafe { libc::geteuid() };
+
+    let missing = dir.join("missing");
+    let err = albox_ipc::broker::read_broker_uid(&missing, me).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+
+    let target = dir.join("target");
+    write_uid_file(&target, b"12345\n");
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let err = albox_ipc::broker::read_broker_uid(&link, me).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+
+    let sub = dir.join("subdir");
+    fs::create_dir(&sub).unwrap();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = albox_ipc::broker::read_broker_uid(&sub, me).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("regular file"), "{err}");
+
+    let fifo = dir.join("fifo");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+    let err = albox_ipc::broker::read_broker_uid(&fifo, me).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("regular file"), "{err}");
+
+    let wrong_owner = me.wrapping_add(1);
+    let err = albox_ipc::broker::read_broker_uid(&target, wrong_owner).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("owner uid"), "{err}");
+
+    for mode in [0o664u32, 0o646, 0o4644] {
+        let p = dir.join(format!("mode-{mode:o}"));
+        write_uid_file(&p, b"12345\n");
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        let err = albox_ipc::broker::read_broker_uid(&p, me).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{mode:o}: {err}");
+        assert!(err.to_string().contains("mode"), "{mode:o}: {err}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_broker_uid_rejects_malformed_and_oversized() {
+    let dir = uid_temp_dir("reject-content");
+    let me = unsafe { libc::geteuid() };
+
+    let bad_inputs: &[(&str, &[u8])] = &[
+        ("empty", b""),
+        ("only_nl", b"\n"),
+        ("double_nl", b"12345\n\n"),
+        ("crlf", b"12345\r\n"),
+        ("lead_space", b" 12345"),
+        ("trail_space", b"12345 "),
+        ("plus", b"+12345"),
+        ("minus", b"-1"),
+        ("alpha", b"abc"),
+        ("non_utf8", &[0xff, 0xfe]),
+        ("overflow", b"4294967296"),
+    ];
+    for (name, bytes) in bad_inputs {
+        let p = dir.join(name);
+        write_uid_file(&p, bytes);
+        let err = albox_ipc::broker::read_broker_uid(&p, me).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{name}: {err}");
+        assert!(
+            err.to_string().contains("invalid broker uid file"),
+            "{name}: {err}"
+        );
+    }
+
+    let oversized = dir.join("oversized");
+    write_uid_file(&oversized, "1".repeat(33).as_bytes());
+    let err = albox_ipc::broker::read_broker_uid(&oversized, me).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("exceeds"), "{err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

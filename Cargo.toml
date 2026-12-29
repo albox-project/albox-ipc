@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "albox-ipc"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Unlicense"
 description = "Albox IPC: length-prefixed versioned JSON over Unix sockets, with SO_PEERCRED and SCM_RIGHTS"

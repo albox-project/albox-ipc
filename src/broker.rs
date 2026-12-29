@@ -7,9 +7,10 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,7 +21,82 @@ use std::time::Duration;
 pub const BROKER_ID: &str = "com.albox.system.ipc-broker";
 pub const ROOT_ID: &str = "root";
 pub const DISPATCHER_ID: &str = "com.albox.system.dispatcher";
+pub const BROKER_UID_FILE: &str = "/etc/albox-ipc-broker/broker-uid";
+const MAX_BROKER_UID_BYTES: usize = 32;
 const APP_VERIFY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Read and validate the broker UID from `path`.
+///
+/// Opens `path` with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, checks via `fstat`
+/// that it is a regular file owned by `expected_owner` with no setuid, setgid,
+/// sticky, group-write, or world-write bits (`mode & 0o7022 == 0`), reads at
+/// most [`MAX_BROKER_UID_BYTES`] bytes, strips at most one trailing `\n`, and
+/// parses strictly ASCII decimal digits as `u32`.
+pub fn read_broker_uid(path: impl AsRef<Path>, expected_owner: u32) -> io::Result<u32> {
+    let path = path.as_ref();
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let md = file.metadata()?;
+    if !md.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsafe broker uid file {}: must be a regular file", path.display()),
+        ));
+    }
+    if md.uid() != expected_owner {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsafe broker uid file {}: owner uid {} != expected {expected_owner}",
+                path.display(),
+                md.uid()
+            ),
+        ));
+    }
+    if md.mode() & 0o7022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsafe broker uid file {}: mode {:o} is unsafe",
+                path.display(),
+                md.mode() & 0o7777
+            ),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_BROKER_UID_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_BROKER_UID_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid broker uid file {}: exceeds {MAX_BROKER_UID_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let raw = buf.strip_suffix(b"\n").unwrap_or(&buf);
+    if raw.is_empty() || !raw.iter().all(|b| b.is_ascii_digit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid broker uid file {}: expected ASCII decimal uid",
+                path.display()
+            ),
+        ));
+    }
+    std::str::from_utf8(raw)
+        .expect("ASCII digits are valid UTF-8")
+        .parse::<u32>()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid broker uid file {}: {e}", path.display()),
+            )
+        })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrokerOp {
