@@ -2,7 +2,10 @@ use albox_ipc::broker::{
     app_answer_matches, verify_daemon, Broker, BrokerConfig, Identity, ProcView, BROKER_ID,
     DISPATCHER_ID,
 };
-use albox_ipc::{send_message, BusClient, Deadline, Error, Kind, Message, MAX_REQUEST_LEN};
+use albox_ipc::{
+    send_message, BusClient, ConnectState, Deadline, Error, Kind, Message, ReconnectPolicy,
+    ReconnectingBus, MAX_REQUEST_LEN,
+};
 use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};
@@ -1833,4 +1836,212 @@ fn read_broker_uid_rejects_malformed_and_oversized() {
     assert!(err.to_string().contains("exceeds"), "{err}");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reconnecting_bus_survives_broker_restart() {
+    let (b1, s, d) = broker("reconnect");
+    let uid = unsafe { libc::geteuid() };
+    let policy = ReconnectPolicy {
+        initial_delay: Duration::from_millis(20),
+        max_delay: Duration::from_millis(100),
+        connect_timeout: Duration::from_millis(500),
+    };
+    let mut caller = ReconnectingBus::new(&s, "com.albox.system.caller", uid, policy);
+    assert_eq!(caller.expected_uid(), uid);
+    assert_eq!(caller.ensure_connected().unwrap(), ConnectState::Connected);
+    assert_eq!(caller.generation(), 1);
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let ws = s.clone();
+    let w1 = std::thread::spawn(move || {
+        let mut worker = connect(&ws, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+        ready_tx.send(()).unwrap();
+        let req = worker.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(req.from.as_deref(), Some("com.albox.system.caller"));
+        worker.reply(&req, json!({"round": 1})).unwrap();
+        let ev = worker.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(ev.kind, Kind::Event);
+        assert_eq!(ev.from.as_deref(), Some("com.albox.system.caller"));
+    });
+    ready_rx.recv().unwrap();
+    let r1 = caller
+        .request(
+            "com.albox.system.worker",
+            "ping",
+            json!(null),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(r1.payload, json!({"round": 1}));
+    caller
+        .send_event("com.albox.system.worker", "ev", json!({"n": 1}))
+        .unwrap();
+    w1.join().unwrap();
+
+    let missing = caller
+        .request("nobody", "missing", json!(null), Duration::from_secs(1))
+        .unwrap_err();
+    assert!(matches!(missing, Error::Remote { ref code, .. } if code == "target_unavailable"));
+    assert!(caller.is_connected());
+    assert_eq!(caller.generation(), 1);
+
+    b1.shutdown();
+    assert!(matches!(
+        caller.recv(Duration::from_secs(2)),
+        Err(Error::Closed)
+    ));
+    assert!(!caller.is_connected());
+
+    let s2 = s.clone();
+    let d2 = d.clone();
+    let starter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        let mut c = BrokerConfig::new(&s2, &d2);
+        c.root_uid = unsafe { libc::getuid() };
+        c.trusted_owner = c.root_uid;
+        Broker::start(c).unwrap()
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "timed out waiting to reconnect");
+        match caller.ensure_connected() {
+            Ok(ConnectState::Reconnected) => break,
+            Ok(ConnectState::Backoff(_)) | Err(_) => {
+                std::thread::sleep(caller.retry_after().unwrap_or(Duration::from_millis(5)));
+            }
+            Ok(other) => panic!("unexpected state: {other:?}"),
+        }
+    }
+    assert_eq!(caller.generation(), 2);
+    assert!(caller.is_connected());
+    assert!(caller.retry_after().is_none());
+    let b2 = starter.join().unwrap();
+
+    let (ready_tx2, ready_rx2) = std::sync::mpsc::channel();
+    let ws2 = s.clone();
+    let w2 = std::thread::spawn(move || {
+        let mut worker = connect(&ws2, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+        ready_tx2.send(()).unwrap();
+        let req = worker.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(req.from.as_deref(), Some("com.albox.system.caller"));
+        worker.reply(&req, json!({"round": 2})).unwrap();
+        let ev = worker.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(ev.kind, Kind::Event);
+        assert_eq!(ev.from.as_deref(), Some("com.albox.system.caller"));
+        worker
+            .send_event("com.albox.system.caller", "back", json!({"ok": true}))
+            .unwrap();
+    });
+    ready_rx2.recv().unwrap();
+    let r2 = caller
+        .request(
+            "com.albox.system.worker",
+            "ping",
+            json!(null),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(r2.payload, json!({"round": 2}));
+    caller
+        .send_event("com.albox.system.worker", "ev", json!({"n": 2}))
+        .unwrap();
+    let (g_ev, back) = caller.recv(Duration::from_secs(2)).unwrap();
+    assert_eq!(g_ev, 2);
+    assert_eq!(back.kind, Kind::Event);
+    assert_eq!(back.from.as_deref(), Some("com.albox.system.worker"));
+    w2.join().unwrap();
+
+    caller.disconnect();
+    assert!(!caller.is_connected());
+    b2.shutdown();
+    let _ = fs::remove_dir_all(&d);
+    println!("BROKER_RECONNECT PASS");
+}
+
+#[test]
+fn reconnecting_bus_rejects_stale_reply_across_restart() {
+    let (b1, s, d) = broker("stale-reply");
+    let uid = unsafe { libc::geteuid() };
+    let mut worker =
+        ReconnectingBus::new(&s, "com.albox.system.worker", uid, ReconnectPolicy::default());
+    assert_eq!(worker.ensure_connected().unwrap(), ConnectState::Connected);
+    assert_eq!(worker.generation(), 1);
+
+    let (c1_ready_tx, c1_ready_rx) = std::sync::mpsc::channel();
+    let s1 = s.clone();
+    let c1 = std::thread::spawn(move || {
+        let mut caller = connect(&s1, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
+        c1_ready_tx.send(()).unwrap();
+        caller.request(
+            "com.albox.system.worker",
+            "caller_op",
+            json!({}),
+            Duration::from_secs(2),
+        )
+    });
+    c1_ready_rx.recv().unwrap();
+    let (g1, held_req) = worker.recv(Duration::from_secs(2)).unwrap();
+    assert_eq!(g1, 1);
+
+    b1.shutdown();
+    assert!(matches!(c1.join().unwrap(), Err(Error::Closed)));
+    assert!(matches!(
+        worker.recv(Duration::from_secs(2)),
+        Err(Error::Closed)
+    ));
+    assert!(!worker.is_connected());
+
+    let mut cfg = BrokerConfig::new(&s, &d);
+    cfg.root_uid = unsafe { libc::getuid() };
+    cfg.trusted_owner = cfg.root_uid;
+    let b2 = Broker::start(cfg).unwrap();
+
+    assert_eq!(
+        worker.ensure_connected().unwrap(),
+        ConnectState::Reconnected
+    );
+    assert_eq!(worker.generation(), 2);
+
+    let (c2_ready_tx, c2_ready_rx) = std::sync::mpsc::channel();
+    let s2 = s.clone();
+    let c2 = std::thread::spawn(move || {
+        let mut other = connect(&s2, "com.albox.system.other", Duration::from_secs(1)).unwrap();
+        c2_ready_tx.send(()).unwrap();
+        other
+            .request(
+                "com.albox.system.worker",
+                "other_op",
+                json!({}),
+                Duration::from_secs(2),
+            )
+            .unwrap()
+    });
+    c2_ready_rx.recv().unwrap();
+    let (g_fresh, fresh_req) = worker.recv(Duration::from_secs(2)).unwrap();
+    assert_eq!(g_fresh, 2);
+    assert_eq!(held_req.id, fresh_req.id);
+
+    assert!(matches!(
+        worker.reply(g1, &held_req, json!({"answer_for": "caller"})),
+        Err(Error::Closed)
+    ));
+    assert!(worker.is_connected());
+    assert!(matches!(
+        worker.reply_error(g1, &held_req, "stale", "old"),
+        Err(Error::Closed)
+    ));
+    assert!(worker.is_connected());
+
+    worker
+        .reply(g_fresh, &fresh_req, json!({"answer_for": "other"}))
+        .unwrap();
+    let other_reply = c2.join().unwrap();
+    assert_eq!(other_reply.payload, json!({"answer_for": "other"}));
+
+    worker.disconnect();
+    b2.shutdown();
+    let _ = fs::remove_dir_all(&d);
+    println!("BROKER_STALE_REPLY_REJECTED PASS");
 }

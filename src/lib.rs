@@ -15,7 +15,7 @@ mod policy;
 mod server;
 mod subscription;
 
-pub use bus::BusClient;
+pub use bus::{BusClient, ConnectState, ReconnectPolicy, ReconnectingBus};
 pub use client::Client;
 pub use error::{Error, Result};
 pub use frame::{

@@ -66,10 +66,11 @@ is both the connect/hello retry budget and request deadline (default 5000 ms).
 
 The optional envelope fields `to` and `from` enable identity-addressed messages;
 when absent they are omitted on the wire, preserving v1.0 serialization. The
-broker socket is `/run/albox/ipc-broker.sock`. `BusClient::connect` checks the
-listener's `SO_PEERCRED` uid against `expected_uid` before sending `hello`; on
-mismatch it drops the connection immediately without sending bytes or retrying
-and returns `UnexpectedPeerUid`. On Linux, client-side `SO_PEERCRED` reflects
+broker socket is `/run/albox/ipc-broker.sock`. `BusClient::connect` and
+`ReconnectingBus::ensure_connected` check the listener's `SO_PEERCRED` uid
+against `expected_uid` before sending `hello`; on mismatch they drop the
+connection immediately without sending bytes or retrying and return
+`UnexpectedPeerUid`. On Linux, client-side `SO_PEERCRED` reflects
 the listener's effective UID at `listen()`. A new peer must first send a
 `hello` request to `com.albox.system.ipc-broker` with payload `{"id":"..."}`.
 The broker verifies `root` using SO_PEERCRED or a daemon using its trusted identity
@@ -127,7 +128,23 @@ a frame that has started must complete within the two-second frame deadline.
 
 The bus client treats a full inbound queue or terminal stream/protocol error as
 closed: it clears queued messages, closes the stream, and returns `Closed` on
-subsequent calls. Deliberately dropped frames are recorded in a bounded 64-entry
+subsequent calls. An idle `recv` timeout and `Error::Remote` (such as
+`target_unavailable`) leave the stream open; EOF, I/O errors, malformed frames,
+mid-frame timeouts, and inbound queue saturation close it.
+
+`ReconnectingBus` wraps a single-connection `BusClient` for callers that need
+non-blocking reconnect with bounded exponential backoff (`ReconnectPolicy`).
+Each `ensure_connected()` call makes at most one connect+hello attempt (with
+the same fail-closed `UnexpectedPeerUid`, `peer_credentials`, and `PathTooLong`
+handling as `BusClient::connect`). While a backoff window is active it returns
+`Ok(ConnectState::Backoff(remaining))` without touching the socket; callers
+can inspect the remaining window via `retry_after()`. `recv()` returns
+`(generation, Message)` and `reply()`/`reply_error()` require the matching
+`generation`, returning `Err(Error::Closed)` for stale requests so a reply from
+before a broker restart cannot be misrouted after request ids reset to 1.
+Broker restart drops in-flight requests and subscriptions; on
+`ConnectState::Reconnected` callers must clear stale state and re-subscribe.
+Deliberately dropped frames are recorded in a bounded 64-entry
 broker ring; stderr reports at most eight drops per connection followed by one
 suppression notice. Non-policy drop lines include only the bound id and message
 id; policy denial drop lines (`unknown_op`, `request_denied`, `event_denied`)

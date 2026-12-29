@@ -18,57 +18,62 @@ pub struct Client {
     pub timeout: Duration,
 }
 
+pub(crate) fn connect_stream(path: &Path, dl: Deadline) -> Result<UnixStream> {
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(Error::PathTooLong);
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
+        *d = *s as libc::c_char;
+    }
+    // SAFETY: plain socket(2); the result is wrapped immediately.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: raw is a fresh, owned fd.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    loop {
+        // SAFETY: addr is a valid sockaddr_un for the given length.
+        let r = unsafe {
+            libc::connect(
+                owned.as_raw_fd(),
+                &addr as *const _ as *const libc::sockaddr,
+                mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if r == 0 {
+            break;
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => {
+                dl.remaining()?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => return Err(e.into()),
+        }
+    }
+    let stream = UnixStream::from(owned);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 impl Client {
     /// Connect to a filesystem socket within `timeout`. A full listen backlog
     /// (EAGAIN on a non-blocking connect) is retried until the deadline.
     pub fn connect(path: impl AsRef<Path>, timeout: Duration) -> Result<Client> {
         let dl = Deadline::after(timeout);
-        let bytes = path.as_ref().as_os_str().as_bytes();
-        let mut addr: libc::sockaddr_un = unsafe { mem::zeroed() };
-        if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
-            return Err(Error::PathTooLong);
-        }
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
-            *d = *s as libc::c_char;
-        }
-        // SAFETY: plain socket(2); the result is wrapped immediately.
-        let raw = unsafe {
-            libc::socket(
-                libc::AF_UNIX,
-                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-                0,
-            )
-        };
-        if raw < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        // SAFETY: raw is a fresh, owned fd.
-        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-        loop {
-            // SAFETY: addr is a valid sockaddr_un for the given length.
-            let r = unsafe {
-                libc::connect(
-                    owned.as_raw_fd(),
-                    &addr as *const _ as *const libc::sockaddr,
-                    mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-                )
-            };
-            if r == 0 {
-                break;
-            }
-            let e = io::Error::last_os_error();
-            match e.kind() {
-                io::ErrorKind::Interrupted => {}
-                io::ErrorKind::WouldBlock => {
-                    dl.remaining()?;
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                _ => return Err(e.into()),
-            }
-        }
-        let stream = UnixStream::from(owned);
-        stream.set_nonblocking(false)?;
+        let stream = connect_stream(path.as_ref(), dl)?;
         Ok(Client {
             stream,
             next_id: 1,
