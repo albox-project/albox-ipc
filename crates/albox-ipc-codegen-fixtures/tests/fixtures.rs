@@ -25,10 +25,7 @@ fn write_identity(dir: &std::path::Path, id: &str) {
     let exe = std::env::current_exe().unwrap();
     let uid = unsafe { libc::getuid() };
     let path = dir.join(format!("{id}.toml"));
-    let body = format!(
-        "id = \"{id}\"\nexe = \"{}\"\nuid = {uid}\n",
-        exe.display()
-    );
+    let body = format!("id = \"{id}\"\nexe = \"{}\"\nuid = {uid}\n", exe.display());
     fs::write(&path, body).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
 }
@@ -64,7 +61,10 @@ fn fixture_parse_request_and_serde_shapes() {
         json!({ "name": "a", "count": "nope", "enabled": true, "type": "t" }),
     ] {
         let msg = Message::new(Kind::Request, 2, "strict_set", bad);
-        assert!(matches!(parse_request(&msg), Err(ParseError::BadRequest(_))));
+        assert!(matches!(
+            parse_request(&msg),
+            Err(ParseError::BadRequest(_))
+        ));
     }
 
     // strict_request = false with empty payload accepts {}, null, scalar, array
@@ -89,7 +89,10 @@ fn fixture_parse_request_and_serde_shapes() {
     ));
     for bad in [json!(["k"]), json!(null), json!("str")] {
         let msg = Message::new(Kind::Request, 5, "get", bad);
-        assert!(matches!(parse_request(&msg), Err(ParseError::BadRequest(_))));
+        assert!(matches!(
+            parse_request(&msg),
+            Err(ParseError::BadRequest(_))
+        ));
     }
 
     // Unknown op
@@ -98,7 +101,12 @@ fn fixture_parse_request_and_serde_shapes() {
 
     // Event parsing: wrong kind, wrong from, unknown op -> None
     let wrong_kind = with_from(
-        Message::new(Kind::Request, 7, "state_gap", json!({ "epoch": 1, "seq": 2 })),
+        Message::new(
+            Kind::Request,
+            7,
+            "state_gap",
+            json!({ "epoch": 1, "seq": 2 }),
+        ),
         SERVICE_ID,
     );
     assert!(parse_event(&wrong_kind).is_none());
@@ -109,10 +117,7 @@ fn fixture_parse_request_and_serde_shapes() {
     );
     assert!(parse_event(&wrong_from).is_none());
 
-    let unknown_ev = with_from(
-        Message::new(Kind::Event, 9, "nope", json!({})),
-        SERVICE_ID,
-    );
+    let unknown_ev = with_from(Message::new(Kind::Event, 9, "nope", json!({})), SERVICE_ID);
     assert!(parse_event(&unknown_ev).is_none());
 
     // Discriminated variant round-trip (non-empty + empty unit variant + unknown tag)
@@ -196,12 +201,20 @@ fn fixture_parse_request_and_serde_shapes() {
 
     // Bare event
     let ev_gap = with_from(
-        Message::new(Kind::Event, 14, "state_gap", json!({ "epoch": 5, "seq": 10 })),
+        Message::new(
+            Kind::Event,
+            14,
+            "state_gap",
+            json!({ "epoch": 5, "seq": 10 }),
+        ),
         SERVICE_ID,
     );
     assert!(matches!(
         parse_event(&ev_gap),
-        Some(Ok(FixtureEventPayload::StateGap(StateGapEvent { epoch: 5, seq: 10 })))
+        Some(Ok(FixtureEventPayload::StateGap(StateGapEvent {
+            epoch: 5,
+            seq: 10
+        })))
     ));
 }
 
@@ -233,14 +246,25 @@ fn broker_fixture_compiles_and_dispatches() {
         }
     }
 
-    let ok = Message::new(Kind::Request, 1, "hello", json!({ "id": "root", "extra": 1 }));
+    let ok = Message::new(
+        Kind::Request,
+        1,
+        "hello",
+        json!({ "id": "root", "extra": 1 }),
+    );
     let parsed = parse_request(&ok).unwrap();
-    let ctx = RequestContext { from: "root", msg_id: 1 };
+    let ctx = RequestContext {
+        from: "root",
+        msg_id: 1,
+    };
     let val = dispatch_parsed(&mut Srv, &ctx, parsed).unwrap();
     assert_eq!(val, json!({ "id": "root" }));
 
     let bad = Message::new(Kind::Request, 2, "hello", json!(["root"]));
-    assert!(matches!(parse_request(&bad), Err(ParseError::BadRequest(_))));
+    assert!(matches!(
+        parse_request(&bad),
+        Err(ParseError::BadRequest(_))
+    ));
 
     assert_eq!(SERVICE_ID, BROKER_ID);
     assert_eq!(IpcBrokerOp::ALL.len(), 2);
@@ -274,7 +298,10 @@ fn fixture_client_and_server_over_broker() {
             _payload: ListPayload,
         ) -> Result<ListReply, ServiceError> {
             Ok(ListReply {
-                meta: ListReplyMeta { version: 1, note: None },
+                meta: ListReplyMeta {
+                    version: 1,
+                    note: None,
+                },
                 raw: serde_json::Map::new(),
                 tags: vec!["a".to_owned()],
                 rows: vec![ListReplyRowsItem {
@@ -290,7 +317,10 @@ fn fixture_client_and_server_over_broker() {
             _ctx: &RequestContext<'_>,
             _payload: GetPayload,
         ) -> Result<GetReply, ServiceError> {
-            Ok(GetReply { found: true, value: Some(json!("v")) })
+            Ok(GetReply {
+                found: true,
+                value: Some(json!("v")),
+            })
         }
 
         fn subscribe(
@@ -362,9 +392,14 @@ fn fixture_client_and_server_over_broker() {
         .unwrap();
     assert!(reply.ok);
 
-    let list_reply = client.list(&ListPayload {}, Duration::from_secs(2)).unwrap();
+    let list_reply = client
+        .list(&ListPayload {}, Duration::from_secs(2))
+        .unwrap();
     let list_json = serde_json::to_value(&list_reply).unwrap();
-    assert!(list_json["meta"].get("note").is_none(), "None must be omitted");
+    assert!(
+        list_json["meta"].get("note").is_none(),
+        "None must be omitted"
+    );
     assert_eq!(list_json["rows"][0]["type"], json!("int"));
     assert_eq!(list_reply.rows[0].r#type, "int");
 
@@ -381,7 +416,10 @@ fn fixture_client_and_server_over_broker() {
     let ev2 = client_bus.recv(Duration::from_secs(2)).unwrap();
     assert!(matches!(
         parse_event(&ev2),
-        Some(Ok(FixtureEventPayload::StateGap(StateGapEvent { epoch: 3, seq: 8 })))
+        Some(Ok(FixtureEventPayload::StateGap(StateGapEvent {
+            epoch: 3,
+            seq: 8
+        })))
     ));
 
     srv_thread.join().unwrap();

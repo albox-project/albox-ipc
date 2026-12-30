@@ -148,9 +148,13 @@ fn bus_mode() {
     config.root_uid = uid;
     config.trusted_owner = uid;
     let broker = Broker::start(config).unwrap();
-    let mut worker =
-        BusClient::connect(&path, "com.albox.system.worker", Duration::from_secs(1), uid)
-            .unwrap();
+    let mut worker = BusClient::connect(
+        &path,
+        "com.albox.system.worker",
+        Duration::from_secs(1),
+        uid,
+    )
+    .unwrap();
     let thread = std::thread::spawn(move || {
         let mut observed = Vec::new();
         for _ in 0..3 {
@@ -308,16 +312,14 @@ fn bus_mode() {
         "{bad_uid:?}"
     );
     let socket_with_uid = ctl()
-        .args([
-            "--socket",
-            "/tmp/x",
-            "--broker-uid",
-            &uid_arg,
-            "ping",
-        ])
+        .args(["--socket", "/tmp/x", "--broker-uid", &uid_arg, "ping"])
         .output()
         .unwrap();
-    assert_eq!(socket_with_uid.status.code(), Some(2), "{socket_with_uid:?}");
+    assert_eq!(
+        socket_with_uid.status.code(),
+        Some(2),
+        "{socket_with_uid:?}"
+    );
     assert!(
         String::from_utf8_lossy(&socket_with_uid.stderr).contains("require --bus"),
         "{socket_with_uid:?}"

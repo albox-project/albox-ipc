@@ -181,7 +181,11 @@ pub fn service_stem_from_path(path: &Path) -> Result<String, SchemaError> {
     Ok(stem.to_owned())
 }
 
-fn validate_field(name: &str, spec: &FieldSpec, is_request_payload: bool) -> Result<(), SchemaError> {
+fn validate_field(
+    name: &str,
+    spec: &FieldSpec,
+    is_request_payload: bool,
+) -> Result<(), SchemaError> {
     if !is_valid_scalar_type(&spec.ty) {
         return Err(SchemaError(format!(
             "field {name}: invalid type {:?}",
@@ -249,9 +253,7 @@ fn validate_field(name: &str, spec: &FieldSpec, is_request_payload: bool) -> Res
                     "field {name}: structured object is not allowed in request payload"
                 )));
             }
-            if spec.fields.is_some()
-                && (spec.discriminator.is_some() || spec.variants.is_some())
-            {
+            if spec.fields.is_some() && (spec.discriminator.is_some() || spec.variants.is_some()) {
                 return Err(SchemaError(format!(
                     "field {name}: object cannot combine fields with discriminator/variants"
                 )));
@@ -396,7 +398,9 @@ pub fn validate_interface(iface: &InterfaceFile) -> Result<(), SchemaError> {
 
 fn validate_pattern_list(ctx: &str, patterns: &[String]) -> Result<(), SchemaError> {
     if patterns.is_empty() {
-        return Err(SchemaError(format!("{ctx}: pattern list must be non-empty")));
+        return Err(SchemaError(format!(
+            "{ctx}: pattern list must be non-empty"
+        )));
     }
     let mut seen = BTreeSet::new();
     for p in patterns {
@@ -418,10 +422,7 @@ pub fn validate_acl(acl: &AclFile) -> Result<(), SchemaError> {
         )));
     }
     if !is_valid_service_id(&acl.service) {
-        return Err(SchemaError(format!(
-            "invalid service id {:?}",
-            acl.service
-        )));
+        return Err(SchemaError(format!("invalid service id {:?}", acl.service)));
     }
     for (op, callers) in &acl.requests {
         if !is_valid_op_or_code(op, Some(64)) {

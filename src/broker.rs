@@ -1,5 +1,5 @@
-use crate::policy::{load_policy, Policy, RequestDeny};
 pub use crate::policy::PolicyStats;
+use crate::policy::{load_policy, Policy, RequestDeny};
 use crate::{
     peer_credentials, recv_message, send_message, Deadline, Error, Kind, Message, PeerCred, Result,
     MAX_REPLY_LEN, MAX_REQUEST_LEN,
@@ -43,7 +43,10 @@ pub fn read_broker_uid(path: impl AsRef<Path>, expected_owner: u32) -> io::Resul
     if !md.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unsafe broker uid file {}: must be a regular file", path.display()),
+            format!(
+                "unsafe broker uid file {}: must be a regular file",
+                path.display()
+            ),
         ));
     }
     if md.uid() != expected_owner {
@@ -503,7 +506,13 @@ fn send_with_fd_limit(
             return SendOutcome::FdLimit;
         }
     }
-    let res = send_message(&peer.stream, msg, max, Some(fd.as_fd()), Deadline::after(timeout));
+    let res = send_message(
+        &peer.stream,
+        msg,
+        max,
+        Some(fd.as_fd()),
+        Deadline::after(timeout),
+    );
     drop(fd);
     if res.is_ok() {
         SendOutcome::Sent
@@ -570,14 +579,7 @@ fn drop_note(state: &State, peer: &Peer, reason: &str, msg_id: u64) {
     let line = format!("albox-ipc-broker: drop {reason} from={id} id={msg_id}");
     emit_drop_note(state, peer, line);
 }
-fn drop_policy_note(
-    state: &State,
-    peer: &Peer,
-    reason: &str,
-    msg_id: u64,
-    to: &str,
-    op: &str,
-) {
+fn drop_policy_note(state: &State, peer: &Peer, reason: &str, msg_id: u64, to: &str, op: &str) {
     let id = peer
         .id
         .lock()
@@ -597,7 +599,8 @@ fn drop_policy_note(
     } else {
         "-"
     };
-    let line = format!("albox-ipc-broker: drop {reason} from={id} to={safe_to} op={safe_op} id={msg_id}");
+    let line =
+        format!("albox-ipc-broker: drop {reason} from={id} to={safe_to} op={safe_op} id={msg_id}");
     emit_drop_note(state, peer, line);
 }
 fn connection(

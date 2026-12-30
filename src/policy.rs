@@ -36,7 +36,12 @@ impl Policy {
         self.stats
     }
 
-    pub fn check_request(&self, from: &str, to: &str, op: &str) -> std::result::Result<(), RequestDeny> {
+    pub fn check_request(
+        &self,
+        from: &str,
+        to: &str,
+        op: &str,
+    ) -> std::result::Result<(), RequestDeny> {
         let Some(svc) = self.services.get(to) else {
             return Err(RequestDeny::PermissionDenied);
         };
@@ -129,8 +134,8 @@ fn sorted_dir_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let entries = fs::read_dir(dir)
         .map_err(|e| Error::Malformed(format!("cannot read directory {}: {e}", dir.display())))?;
     for entry in entries {
-        let entry = entry
-            .map_err(|e| Error::Malformed(format!("error reading {}: {e}", dir.display())))?;
+        let entry =
+            entry.map_err(|e| Error::Malformed(format!("error reading {}: {e}", dir.display())))?;
         let path = entry.path();
         let md = fs::symlink_metadata(&path)
             .map_err(|e| Error::Malformed(format!("cannot stat {}: {e}", path.display())))?;
@@ -163,10 +168,12 @@ fn read_safe_toml(path: &Path, owner: u32) -> Result<String> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
-        .map_err(|e| Error::Malformed(format!("cannot open policy file {}: {e}", path.display())))?;
-    let md = file
-        .metadata()
-        .map_err(|e| Error::Malformed(format!("cannot stat policy file {}: {e}", path.display())))?;
+        .map_err(|e| {
+            Error::Malformed(format!("cannot open policy file {}: {e}", path.display()))
+        })?;
+    let md = file.metadata().map_err(|e| {
+        Error::Malformed(format!("cannot stat policy file {}: {e}", path.display()))
+    })?;
     if !md.file_type().is_file() {
         return Err(Error::Malformed(format!(
             "unsafe policy file {}: must be a regular file",
@@ -189,7 +196,10 @@ fn read_safe_toml(path: &Path, owner: u32) -> Result<String> {
     }
     let mut src = String::new();
     file.read_to_string(&mut src).map_err(|e| {
-        Error::Malformed(format!("cannot read policy file {} as UTF-8: {e}", path.display()))
+        Error::Malformed(format!(
+            "cannot read policy file {} as UTF-8: {e}",
+            path.display()
+        ))
     })?;
     Ok(src)
 }
@@ -297,7 +307,11 @@ pub fn load_policy(
                 .iface
                 .requests
                 .keys()
-                .filter(|op| svc.acl.as_ref().is_none_or(|a| !a.requests.contains_key(*op)))
+                .filter(|op| {
+                    svc.acl
+                        .as_ref()
+                        .is_none_or(|a| !a.requests.contains_key(*op))
+                })
                 .count();
             let ev_denied = svc
                 .iface
@@ -323,10 +337,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn make_temp_root(tag: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!(
-            "albox-ipc-policy-{tag}-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("albox-ipc-policy-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
@@ -348,7 +360,8 @@ mod tests {
         fs::create_dir(&acls).unwrap();
         fs::set_permissions(&acls, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let broker_toml = include_str!("../files/albox-ipc/com.albox.system.ipc-broker.interface.toml");
+        let broker_toml =
+            include_str!("../files/albox-ipc/com.albox.system.ipc-broker.interface.toml");
         write_mode(
             &ifaces.join("com.albox.system.ipc-broker.toml"),
             broker_toml,
@@ -421,7 +434,9 @@ to = ["root"]
             Err(RequestDeny::UnknownOp)
         ));
         assert!(!policy.event_allowed("com.albox.system.demo", "ghost_ev", "root"));
-        assert!(policy.check_request("root", "com.albox.system.demo", "ping").is_ok());
+        assert!(policy
+            .check_request("root", "com.albox.system.demo", "ping")
+            .is_ok());
         assert!(matches!(
             policy.check_request("root", "com.albox.system.demo", "secret"),
             Err(RequestDeny::PermissionDenied)
@@ -439,13 +454,19 @@ to = ["root"]
         assert!(pattern_matches("any", "com.albox.system.caller"));
         assert!(pattern_matches("any", "com.albox.app.demo"));
 
-        assert!(pattern_matches("com.albox.system.*", "com.albox.system.caller"));
+        assert!(pattern_matches(
+            "com.albox.system.*",
+            "com.albox.system.caller"
+        ));
         assert!(!pattern_matches("com.albox.system.*", "root"));
         assert!(!pattern_matches("com.albox.system.*", "com.albox.app.demo"));
 
         assert!(pattern_matches("com.albox.app.*", "com.albox.app.demo"));
         assert!(!pattern_matches("com.albox.app.*", "root"));
-        assert!(!pattern_matches("com.albox.app.*", "com.albox.system.caller"));
+        assert!(!pattern_matches(
+            "com.albox.app.*",
+            "com.albox.system.caller"
+        ));
 
         let root = make_temp_root("refusals");
         let owner = unsafe { libc::getuid() };
@@ -453,7 +474,9 @@ to = ["root"]
         write_mode(&good, "schema = 1\n", 0o644);
 
         // read_safe_toml rejects wrong file owner
-        let err = read_safe_toml(&good, owner.wrapping_add(1)).unwrap_err().to_string();
+        let err = read_safe_toml(&good, owner.wrapping_add(1))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("owner uid"), "{err}");
 
         // read_safe_toml rejects setuid/setgid/sticky mode

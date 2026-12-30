@@ -118,8 +118,7 @@ fn identity_file_uid_and_starttime_matrix() {
     let b = Broker::start(cfg).unwrap();
     let bound = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     drop(bound);
-    let wrong_exe_bound =
-        connect(&s, "com.albox.system.wrongexe", Duration::from_secs(1)).unwrap();
+    let wrong_exe_bound = connect(&s, "com.albox.system.wrongexe", Duration::from_secs(1)).unwrap();
     drop(wrong_exe_bound);
     for bad_id in ["com.albox.system.wronguid", "com.albox.app.nope"] {
         let err = match connect(&s, bad_id, Duration::from_millis(300)) {
@@ -157,7 +156,11 @@ fn starttime_recheck() {
         gid: 1,
         pid: 1,
     };
-    assert!(verify_daemon(&entry, cred, &FakeProc { starttime: Some(1) }));
+    assert!(verify_daemon(
+        &entry,
+        cred,
+        &FakeProc { starttime: Some(1) }
+    ));
     assert!(!verify_daemon(&entry, cred, &FakeProc { starttime: None }));
     assert!(!verify_daemon(
         &entry,
@@ -224,8 +227,7 @@ fn hello_retry_and_prehello_deadline() {
 fn routed_error_event_idle_shutdown() {
     let (b, s, d) = broker("route");
     let mut a = connect(&s, "root", Duration::from_secs(1)).unwrap();
-    let mut target =
-        connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let mut target = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     let h = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
         let r = target.recv(Duration::from_secs(2)).unwrap();
@@ -288,8 +290,7 @@ fn no_fd_and_socket_path_cases() {
     )
     .unwrap();
     assert_eq!(refusal.message.payload["code"], "fd_not_allowed");
-    let mut target =
-        connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let mut target = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     let responder = std::thread::spawn(move || {
         let req = target.recv(Duration::from_secs(1)).unwrap();
         target.reply(&req, json!("still-open")).unwrap();
@@ -355,8 +356,7 @@ fn no_fd_and_socket_path_cases() {
 #[test]
 fn slow_peer_other_route_survives() {
     let (b, s, d) = broker("slow");
-    let mut flood =
-        connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
+    let mut flood = connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
     let mut slow = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     let start = Instant::now();
     for _ in 0..100 {
@@ -367,10 +367,8 @@ fn slow_peer_other_route_survives() {
             break;
         }
     }
-    let mut worker =
-        connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
-    let mut other =
-        connect(&s, "com.albox.system.other", Duration::from_secs(1)).unwrap();
+    let mut worker = connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let mut other = connect(&s, "com.albox.system.other", Duration::from_secs(1)).unwrap();
     let answer = std::thread::spawn(move || {
         let req = other.recv(Duration::from_secs(1)).unwrap();
         other.reply(&req, json!("ok")).unwrap();
@@ -455,8 +453,7 @@ fn pending_limit_and_unbound_cap() {
         Deadline::after(Duration::from_secs(1)),
     )
     .unwrap();
-    let mut target =
-        connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let mut target = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     for id in 1..=65 {
         let m = Message::new(Kind::Request, id, "hold", json!({})).with_to("com.albox.system.test");
         send_message(
@@ -574,10 +571,8 @@ fn hard_connection_cap_and_slowloris_request_limit() {
     )
     .unwrap();
     raw.write_all(&[50, 0]).unwrap();
-    let mut worker =
-        connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
-    let mut other =
-        connect(&s, "com.albox.system.other", Duration::from_secs(1)).unwrap();
+    let mut worker = connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let mut other = connect(&s, "com.albox.system.other", Duration::from_secs(1)).unwrap();
     let responder = std::thread::spawn(move || {
         let request = other.recv(Duration::from_secs(1)).unwrap();
         other.reply(&request, json!("unblocked")).unwrap();
@@ -605,10 +600,8 @@ fn hard_connection_cap_and_slowloris_request_limit() {
 fn oversized_request_and_wrong_target_reply_are_rejected() {
     let (b, s, d) = broker("spoof");
     let mut a = connect(&s, "root", Duration::from_secs(1)).unwrap();
-    let mut target =
-        connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
-    let mut attacker =
-        connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
+    let mut target = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let mut attacker = connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
     let (req_tx, req_rx) = std::sync::mpsc::channel();
     let target_thread = std::thread::spawn(move || {
         let req = target.recv(Duration::from_secs(3)).unwrap();
@@ -684,8 +677,7 @@ fn broker_exit_wakes_blocked_recv() {
 fn target_disconnect_fails_pending_request() {
     let (b, s, d) = broker("target-drop");
     let mut caller = connect(&s, "root", Duration::from_secs(1)).unwrap();
-    let mut target =
-        connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let mut target = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     let wait = std::thread::spawn(move || {
         let _ = target.recv(Duration::from_secs(2));
         drop(target);
@@ -833,8 +825,7 @@ fn malformed_envelope_and_first_frame_are_refused() {
 #[test]
 fn bus_inbound_queue_saturation_is_terminal() {
     let (b, s, d) = broker("queue-full");
-    let mut waiter =
-        connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let mut waiter = connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
     let target = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     let sender = connect(&s, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
     let waiting = std::thread::spawn(move || {
@@ -890,8 +881,7 @@ fn start_dispatcher(
 ) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>) {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let mut dispatcher =
-            connect(&path, DISPATCHER_ID, Duration::from_secs(1)).unwrap();
+        let mut dispatcher = connect(&path, DISPATCHER_ID, Duration::from_secs(1)).unwrap();
         ready_tx.send(()).unwrap();
         let request = dispatcher.recv(Duration::from_secs(2)).unwrap();
         assert_eq!(request.op, "identify_pid");
@@ -936,8 +926,7 @@ fn app_verify_through_dispatcher() {
     let app = connect(&s, "com.albox.app.demo", Duration::from_millis(100));
     let app = app.unwrap();
     dispatcher_thread.join().unwrap();
-    let mut daemon =
-        connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let mut daemon = connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
     let worker = std::thread::spawn(move || {
         let request = daemon.recv(Duration::from_secs(2)).unwrap();
         assert_eq!(request.from.as_deref(), Some("com.albox.app.demo"));
@@ -996,8 +985,7 @@ fn app_spoof_denied() {
 
     // A silent dispatcher holds the verification slot, but not other connections.
     let silent = connect(&s, DISPATCHER_ID, Duration::from_secs(1)).unwrap();
-    let mut worker =
-        connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
+    let mut worker = connect(&s, "com.albox.system.worker", Duration::from_secs(1)).unwrap();
     let worker_thread = std::thread::spawn(move || {
         let req = worker.recv(Duration::from_secs(2)).unwrap();
         worker.reply(&req, json!({"alive":true})).unwrap();
@@ -1179,7 +1167,8 @@ struct PolicyFixture {
 
 impl PolicyFixture {
     fn new(tag: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("albox-policy-test-{}-{tag}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("albox-policy-test-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let ident_dir = root.join("identity.d");
         let iface_dir = root.join("interfaces");
@@ -1344,36 +1333,76 @@ fn run_policy_traffic(socket: &std::path::Path, policy_on: bool) -> Vec<String> 
 
     // Allowed: root -> test.ping
     let r = root
-        .request("com.albox.system.test", "ping", json!({}), Duration::from_secs(1))
+        .request(
+            "com.albox.system.test",
+            "ping",
+            json!({}),
+            Duration::from_secs(1),
+        )
         .unwrap();
     assert_eq!(r.payload, json!({"ok":true}));
 
     // Allowed: worker -> test.admin
     let r = worker
-        .request("com.albox.system.test", "admin", json!({}), Duration::from_secs(1))
+        .request(
+            "com.albox.system.test",
+            "admin",
+            json!({}),
+            Duration::from_secs(1),
+        )
         .unwrap();
     assert_eq!(r.payload, json!({"ok":true}));
 
     // Undeclared caller: caller -> test.admin
-    let res_caller = caller.request("com.albox.system.test", "admin", json!({}), Duration::from_secs(1));
+    let res_caller = caller.request(
+        "com.albox.system.test",
+        "admin",
+        json!({}),
+        Duration::from_secs(1),
+    );
     // Undeclared op: caller -> test.bogus
-    let res_op = caller.request("com.albox.system.test", "bogus", json!({}), Duration::from_secs(1));
+    let res_op = caller.request(
+        "com.albox.system.test",
+        "bogus",
+        json!({}),
+        Duration::from_secs(1),
+    );
     // Omitted op: caller -> test.omitted
-    let res_omitted = caller.request("com.albox.system.test", "omitted", json!({}), Duration::from_secs(1));
+    let res_omitted = caller.request(
+        "com.albox.system.test",
+        "omitted",
+        json!({}),
+        Duration::from_secs(1),
+    );
 
     let seen = target_thread.join().unwrap();
 
     if policy_on {
-        assert!(matches!(res_caller, Err(Error::Remote { ref code, .. }) if code == "permission_denied"), "{res_caller:?}");
-        assert!(matches!(res_op, Err(Error::Remote { ref code, .. }) if code == "unknown_op"), "{res_op:?}");
-        assert!(matches!(res_omitted, Err(Error::Remote { ref code, .. }) if code == "permission_denied"), "{res_omitted:?}");
+        assert!(
+            matches!(res_caller, Err(Error::Remote { ref code, .. }) if code == "permission_denied"),
+            "{res_caller:?}"
+        );
+        assert!(
+            matches!(res_op, Err(Error::Remote { ref code, .. }) if code == "unknown_op"),
+            "{res_op:?}"
+        );
+        assert!(
+            matches!(res_omitted, Err(Error::Remote { ref code, .. }) if code == "permission_denied"),
+            "{res_omitted:?}"
+        );
         // caller receives allowed notice
         let ev = caller.recv(Duration::from_secs(1)).unwrap();
         assert_eq!(ev.op, "notice");
         // caller does NOT receive omitted_ev
-        assert!(matches!(caller.recv(Duration::from_millis(150)), Err(Error::Timeout)));
+        assert!(matches!(
+            caller.recv(Duration::from_millis(150)),
+            Err(Error::Timeout)
+        ));
         // worker does NOT receive notice
-        assert!(matches!(worker.recv(Duration::from_millis(150)), Err(Error::Timeout)));
+        assert!(matches!(
+            worker.recv(Duration::from_millis(150)),
+            Err(Error::Timeout)
+        ));
     } else {
         assert!(res_caller.is_ok(), "{res_caller:?}");
         assert!(res_op.is_ok(), "{res_op:?}");
@@ -1408,24 +1437,55 @@ fn policy_on_and_off_same_traffic() {
     let _seen_on = run_policy_traffic(&fx_on.socket, true);
 
     let notes = b_on.drop_notes();
-    assert!(notes.iter().any(|n| n.contains("albox-ipc-broker: drop request_denied") && n.contains("to=com.albox.system.test op=admin")));
-    assert!(notes.iter().any(|n| n.contains("albox-ipc-broker: drop unknown_op") && n.contains("to=com.albox.system.test op=bogus")));
-    assert!(notes.iter().any(|n| n.contains("albox-ipc-broker: drop event_denied") && n.contains("to=com.albox.system.worker op=notice")));
+    assert!(notes
+        .iter()
+        .any(|n| n.contains("albox-ipc-broker: drop request_denied")
+            && n.contains("to=com.albox.system.test op=admin")));
+    assert!(notes
+        .iter()
+        .any(|n| n.contains("albox-ipc-broker: drop unknown_op")
+            && n.contains("to=com.albox.system.test op=bogus")));
+    assert!(notes
+        .iter()
+        .any(|n| n.contains("albox-ipc-broker: drop event_denied")
+            && n.contains("to=com.albox.system.worker op=notice")));
 
     // Peer identify_pid is refused; invalid op/to log as "-"
-    let mut caller = connect(&fx_on.socket, "com.albox.system.caller", Duration::from_secs(1)).unwrap();
+    let mut caller = connect(
+        &fx_on.socket,
+        "com.albox.system.caller",
+        Duration::from_secs(1),
+    )
+    .unwrap();
     let err = caller
-        .request(DISPATCHER_ID, "identify_pid", json!({"pid": 1}), Duration::from_secs(1))
+        .request(
+            DISPATCHER_ID,
+            "identify_pid",
+            json!({"pid": 1}),
+            Duration::from_secs(1),
+        )
         .unwrap_err();
     assert!(matches!(err, Error::Remote { ref code, .. } if code == "permission_denied"));
 
     let err_noacl_decl = caller
-        .request("com.albox.system.noacl", "hello_noacl", json!({}), Duration::from_secs(1))
+        .request(
+            "com.albox.system.noacl",
+            "hello_noacl",
+            json!({}),
+            Duration::from_secs(1),
+        )
         .unwrap_err();
-    assert!(matches!(err_noacl_decl, Error::Remote { ref code, .. } if code == "permission_denied"));
+    assert!(
+        matches!(err_noacl_decl, Error::Remote { ref code, .. } if code == "permission_denied")
+    );
 
     let err_noacl_unk = caller
-        .request("com.albox.system.noacl", "nope", json!({}), Duration::from_secs(1))
+        .request(
+            "com.albox.system.noacl",
+            "nope",
+            json!({}),
+            Duration::from_secs(1),
+        )
         .unwrap_err();
     assert!(matches!(err_noacl_unk, Error::Remote { ref code, .. } if code == "unknown_op"));
 
@@ -1453,25 +1513,43 @@ fn policy_on_and_off_same_traffic() {
         assert_eq!(req.from.as_deref(), Some(BROKER_ID));
         assert_eq!(req.op, "identify_pid");
         dispatcher
-            .reply(&req, json!({"app_id": "com.albox.app.demo", "start_time": start_time}))
+            .reply(
+                &req,
+                json!({"app_id": "com.albox.app.demo", "start_time": start_time}),
+            )
             .unwrap();
     });
     let mut app = connect(&fx_on.socket, "com.albox.app.demo", Duration::from_secs(2)).unwrap();
     disp_thread.join().unwrap();
     // app is allowed on ping (com.albox.app.*) and refused on admin (worker only)
-    let mut target = connect(&fx_on.socket, "com.albox.system.test", Duration::from_secs(1)).unwrap();
+    let mut target = connect(
+        &fx_on.socket,
+        "com.albox.system.test",
+        Duration::from_secs(1),
+    )
+    .unwrap();
     let t_thread = std::thread::spawn(move || {
         let req = target.recv(Duration::from_secs(1)).unwrap();
         assert_eq!(req.from.as_deref(), Some("com.albox.app.demo"));
         target.reply(&req, json!({"ok": "app"})).unwrap();
     });
     let app_reply = app
-        .request("com.albox.system.test", "ping", json!({}), Duration::from_secs(1))
+        .request(
+            "com.albox.system.test",
+            "ping",
+            json!({}),
+            Duration::from_secs(1),
+        )
         .unwrap();
     assert_eq!(app_reply.payload, json!({"ok": "app"}));
     t_thread.join().unwrap();
     let app_denied = app
-        .request("com.albox.system.test", "admin", json!({}), Duration::from_secs(1))
+        .request(
+            "com.albox.system.test",
+            "admin",
+            json!({}),
+            Duration::from_secs(1),
+        )
         .unwrap_err();
     assert!(matches!(app_denied, Error::Remote { ref code, .. } if code == "permission_denied"));
     drop(app);
@@ -1479,7 +1557,12 @@ fn policy_on_and_off_same_traffic() {
     // 65 denied requests do not consume pending slots
     for _ in 0..65 {
         let e = caller
-            .request("com.albox.system.test", "admin", json!({}), Duration::from_secs(1))
+            .request(
+                "com.albox.system.test",
+                "admin",
+                json!({}),
+                Duration::from_secs(1),
+            )
             .unwrap_err();
         assert!(matches!(e, Error::Remote { ref code, .. } if code == "permission_denied"));
     }
@@ -1510,21 +1593,28 @@ fn policy_load_fails_closed() {
     let b = Broker::start(ok_fx.config(true)).unwrap();
     b.shutdown();
 
-    let check_fails = |tag: &str, needle: &str, mutate: fn(&mut PolicyFixture, &mut BrokerConfig)| {
-        let mut fx = PolicyFixture::new(tag);
-        let mut cfg = fx.config(true);
-        mutate(&mut fx, &mut cfg);
-        let err = match Broker::start(cfg) {
-            Ok(b) => {
-                b.shutdown();
-                panic!("{tag}: expected failure containing {needle:?}, but started");
-            }
-            Err(e) => e,
+    let check_fails =
+        |tag: &str, needle: &str, mutate: fn(&mut PolicyFixture, &mut BrokerConfig)| {
+            let mut fx = PolicyFixture::new(tag);
+            let mut cfg = fx.config(true);
+            mutate(&mut fx, &mut cfg);
+            let err = match Broker::start(cfg) {
+                Ok(b) => {
+                    b.shutdown();
+                    panic!("{tag}: expected failure containing {needle:?}, but started");
+                }
+                Err(e) => e,
+            };
+            assert!(
+                !fx.socket.exists(),
+                "{tag}: socket must not be created on failure"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(needle),
+                "{tag}: error {msg:?} missing {needle:?}"
+            );
         };
-        assert!(!fx.socket.exists(), "{tag}: socket must not be created on failure");
-        let msg = err.to_string();
-        assert!(msg.contains(needle), "{tag}: error {msg:?} missing {needle:?}");
-    };
 
     check_fails("fc-half-iface", "both be set", |_, c| {
         c.acl_dir = None;
@@ -1548,7 +1638,8 @@ fn policy_load_fails_closed() {
     });
     check_fails("fc-symlink-file", "symlink", |fx, _| {
         let target = fx.iface_dir.join("com.albox.system.test.toml");
-        std::os::unix::fs::symlink(&target, fx.iface_dir.join("com.albox.system.link.toml")).unwrap();
+        std::os::unix::fs::symlink(&target, fx.iface_dir.join("com.albox.system.link.toml"))
+            .unwrap();
     });
     check_fails("fc-non-toml", "non-.toml", |fx, _| {
         let p = fx.iface_dir.join("README.txt");
@@ -1667,7 +1758,14 @@ fn cli_policy_flags_validation() {
     let acl = fx.acl_dir.to_str().unwrap();
 
     for bad in [
-        vec!["--socket", s, "--identity-dir", id, "--interface-dir", iface],
+        vec![
+            "--socket",
+            s,
+            "--identity-dir",
+            id,
+            "--interface-dir",
+            iface,
+        ],
         vec!["--socket", s, "--identity-dir", id, "--acl-dir", acl],
         vec!["--socket", s, "--identity-dir", id, "--interface-dir"],
         vec!["--socket", s, "--identity-dir", id, "--acl-dir"],
@@ -1725,7 +1823,10 @@ fn read_broker_uid_accepts_valid_files() {
     ] {
         let path = dir.join(name);
         write_uid_file(&path, content);
-        assert_eq!(albox_ipc::broker::read_broker_uid(&path, me).unwrap(), expected);
+        assert_eq!(
+            albox_ipc::broker::read_broker_uid(&path, me).unwrap(),
+            expected
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -1771,7 +1872,11 @@ fn read_broker_uid_rejects_missing_symlink_dir_fifo_owner_and_mode() {
         write_uid_file(&p, b"12345\n");
         fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
         let err = albox_ipc::broker::read_broker_uid(&p, me).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{mode:o}: {err}");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidData,
+            "{mode:o}: {err}"
+        );
         assert!(err.to_string().contains("mode"), "{mode:o}: {err}");
     }
 
@@ -1942,8 +2047,12 @@ fn reconnecting_bus_survives_broker_restart() {
 fn reconnecting_bus_rejects_stale_reply_across_restart() {
     let (b1, s, d) = broker("stale-reply");
     let uid = unsafe { libc::geteuid() };
-    let mut worker =
-        ReconnectingBus::new(&s, "com.albox.system.worker", uid, ReconnectPolicy::default());
+    let mut worker = ReconnectingBus::new(
+        &s,
+        "com.albox.system.worker",
+        uid,
+        ReconnectPolicy::default(),
+    );
     assert_eq!(worker.ensure_connected().unwrap(), ConnectState::Connected);
     assert_eq!(worker.generation(), 1);
 
@@ -2144,22 +2253,36 @@ fn reply_fd_forwarded_and_closed_on_error_paths() {
     let raw_svc = UnixStream::connect(&s).unwrap();
     send_message(
         &raw_svc,
-        Message::new(Kind::Request, 1, "hello", json!({"id": "com.albox.system.svc"}))
-            .with_to(albox_ipc::broker::BROKER_ID),
+        Message::new(
+            Kind::Request,
+            1,
+            "hello",
+            json!({"id": "com.albox.system.svc"}),
+        )
+        .with_to(albox_ipc::broker::BROKER_ID),
         MAX_REQUEST_LEN,
         None,
         Deadline::after(Duration::from_secs(1)),
     )
     .unwrap();
-    let _ = recv_message(&raw_svc, MAX_REPLY_LEN, Deadline::after(Duration::from_secs(1))).unwrap();
+    let _ = recv_message(
+        &raw_svc,
+        MAX_REPLY_LEN,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
 
     for op_name in ["get_fd", "no_fd"] {
         let raw_svc_c = raw_svc.try_clone().unwrap();
         let op_owned = op_name.to_owned();
         let srv_err = std::thread::spawn(move || {
-            let req = recv_message(&raw_svc_c, MAX_REPLY_LEN, Deadline::after(Duration::from_secs(1)))
-                .unwrap()
-                .message;
+            let req = recv_message(
+                &raw_svc_c,
+                MAX_REPLY_LEN,
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap()
+            .message;
             let (fd_a, mut fd_b) = UnixStream::pair().unwrap();
             let mut err_msg = Message::new(
                 Kind::Error,
@@ -2262,7 +2385,9 @@ fn reply_fd_forwarded_and_closed_on_error_paths() {
         "expected request_fd drop note, got {notes:?}"
     );
     assert!(
-        notes.iter().any(|n| n.contains("drop non_request_fd from=root id=777")),
+        notes
+            .iter()
+            .any(|n| n.contains("drop non_request_fd from=root id=777")),
         "expected event non_request_fd drop note for id=777, got {notes:?}"
     );
 
@@ -2352,8 +2477,13 @@ fn reply_fd_siocoutq_limit_and_busy_receiver() {
     let raw = UnixStream::connect(&s).unwrap();
     send_message(
         &raw,
-        Message::new(Kind::Request, 1, "hello", json!({"id": "com.albox.system.client"}))
-            .with_to(albox_ipc::broker::BROKER_ID),
+        Message::new(
+            Kind::Request,
+            1,
+            "hello",
+            json!({"id": "com.albox.system.client"}),
+        )
+        .with_to(albox_ipc::broker::BROKER_ID),
         MAX_REQUEST_LEN,
         None,
         Deadline::after(Duration::from_secs(1)),
@@ -2574,8 +2704,11 @@ fn watch_peer_and_peer_state_lifecycle_and_cleanup() {
             .unwrap()
             .parse()
             .unwrap();
-        disp.reply(&req, json!({"app_id": "com.albox.app.demo", "start_time": st}))
-            .unwrap();
+        disp.reply(
+            &req,
+            json!({"app_id": "com.albox.app.demo", "start_time": st}),
+        )
+        .unwrap();
         // Second app hello: reply with an attached fd -> broker drops fd and refuses hello.
         let req2 = disp.recv(Duration::from_secs(1)).unwrap();
         let (fd_a, mut fd_b) = UnixStream::pair().unwrap();
@@ -2640,8 +2773,13 @@ fn reply_fd_dead_caller_closes_only_caller() {
     let raw = UnixStream::connect(&s).unwrap();
     send_message(
         &raw,
-        Message::new(Kind::Request, 1, "hello", json!({"id": "com.albox.system.client"}))
-            .with_to(albox_ipc::broker::BROKER_ID),
+        Message::new(
+            Kind::Request,
+            1,
+            "hello",
+            json!({"id": "com.albox.system.client"}),
+        )
+        .with_to(albox_ipc::broker::BROKER_ID),
         MAX_REQUEST_LEN,
         None,
         Deadline::after(t),
