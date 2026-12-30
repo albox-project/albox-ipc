@@ -1,5 +1,7 @@
 use albox_ipc::broker::{Broker, BrokerConfig, BrokerOp, BROKER_ID};
-use albox_ipc::{recv_message, send_message, Deadline, Kind, Message, MAX_REPLY_LEN, MAX_REQUEST_LEN};
+use albox_ipc::{
+    recv_message, send_message, Deadline, Kind, Message, MAX_REPLY_LEN, MAX_REQUEST_LEN,
+};
 use albox_ipc_codegen::schema::{parse_acl, parse_interface, FieldSpec};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,12 +108,15 @@ fn interface_broker_contract() {
             acl_fences += 1;
         }
     }
-    assert!(iface_fences >= 1, "expected at least one interface TOML fence");
+    assert!(
+        iface_fences >= 1,
+        "expected at least one interface TOML fence"
+    );
     assert!(acl_fences >= 1, "expected at least one ACL TOML fence");
 
     let broker_toml = include_str!("../files/albox-ipc/com.albox.system.ipc-broker.interface.toml");
-    let broker_iface =
-        parse_interface(broker_toml, Some(BROKER_ID)).expect("broker interface TOML must satisfy schema");
+    let broker_iface = parse_interface(broker_toml, Some(BROKER_ID))
+        .expect("broker interface TOML must satisfy schema");
     let peer_state = broker_iface
         .events
         .get("peer_state")
@@ -137,7 +142,10 @@ fn interface_broker_contract() {
 
     let declared_ops: BTreeSet<&str> = broker_iface.requests.keys().map(String::as_str).collect();
     let enum_ops: BTreeSet<&str> = BrokerOp::ALL.iter().map(|op| op.as_str()).collect();
-    assert_eq!(declared_ops, enum_ops, "declared ops must match BrokerOp::ALL");
+    assert_eq!(
+        declared_ops, enum_ops,
+        "declared ops must match BrokerOp::ALL"
+    );
     for op in BrokerOp::ALL {
         assert_eq!(BrokerOp::parse(op.as_str()), Some(*op));
     }
@@ -242,7 +250,10 @@ fn interface_broker_contract() {
     let watch_reply = recv_raw(&root_stream);
     assert_eq!(watch_reply.kind, Kind::Reply);
     assert_eq!(watch_reply.from.as_deref(), Some(BROKER_ID));
-    assert_eq!(watch_reply.payload, json!({"present": false, "instance_id": 0}));
+    assert_eq!(
+        watch_reply.payload,
+        json!({"present": false, "instance_id": 0})
+    );
 
     send_raw(
         &root_stream,

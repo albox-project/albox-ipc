@@ -24,7 +24,10 @@ fn valid_minimal_interface_generates_without_events() {
     assert!(rust.contains("pub struct DemoClient<'a>"));
     assert!(!rust.contains("pub enum DemoEvent"));
     assert!(!rust.contains("pub fn parse_event"));
-    assert_eq!(output_filename("com.albox.system.ipc-broker"), "com_albox_system_ipc_broker.rs");
+    assert_eq!(
+        output_filename("com.albox.system.ipc-broker"),
+        "com_albox_system_ipc_broker.rs"
+    );
 }
 
 #[test]
@@ -61,8 +64,14 @@ version = 1
 [requests.list.reply]
 items = { type = "array", items = { type = "object", bogus = 1, fields = { id = { type = "string" } } } }
 "#;
-    assert!(parse_interface(valid, None).is_ok(), "valid reply array items must pass");
-    assert!(parse_interface(invalid, None).is_err(), "bogus key in array items must fail");
+    assert!(
+        parse_interface(valid, None).is_ok(),
+        "valid reply array items must pass"
+    );
+    assert!(
+        parse_interface(invalid, None).is_err(),
+        "bogus key in array items must fail"
+    );
 }
 
 #[test]
@@ -100,7 +109,10 @@ service = "com.albox.system.demo"
 version = 1
 "#;
     let err = parse_interface(src, None).unwrap_err();
-    assert!(err.to_string().contains("at least one request"), "got: {err}");
+    assert!(
+        err.to_string().contains("at least one request"),
+        "got: {err}"
+    );
 }
 
 #[test]
@@ -115,7 +127,10 @@ version = 1
 data = { type = "object", fields = { id = { type = "string" } } }
 "#;
     let err = parse_interface(with_fields, None).unwrap_err();
-    assert!(err.to_string().contains("requests.set.payload.data"), "got: {err}");
+    assert!(
+        err.to_string().contains("requests.set.payload.data"),
+        "got: {err}"
+    );
 
     let with_variants = r#"
 schema = 1
@@ -127,7 +142,10 @@ version = 1
 data = { type = "object", discriminator = "kind", variants = { a = {} } }
 "#;
     let err = parse_interface(with_variants, None).unwrap_err();
-    assert!(err.to_string().contains("requests.set.payload.data"), "got: {err}");
+    assert!(
+        err.to_string().contains("requests.set.payload.data"),
+        "got: {err}"
+    );
 
     let with_array_obj = r#"
 schema = 1
@@ -139,7 +157,10 @@ version = 1
 items = { type = "array", items = { type = "object", fields = { id = { type = "string" } } } }
 "#;
     let err = parse_interface(with_array_obj, None).unwrap_err();
-    assert!(err.to_string().contains("requests.set.payload.items"), "got: {err}");
+    assert!(
+        err.to_string().contains("requests.set.payload.items"),
+        "got: {err}"
+    );
 }
 
 #[test]
@@ -159,17 +180,9 @@ matrix = { type = "array", items = "array" }
 #[test]
 fn negative_schema_cases() {
     // schema != 1
-    assert!(parse_interface(
-        &VALID_MINIMAL.replace("schema = 1", "schema = 2"),
-        None
-    )
-    .is_err());
+    assert!(parse_interface(&VALID_MINIMAL.replace("schema = 1", "schema = 2"), None).is_err());
     // version == 0
-    assert!(parse_interface(
-        &VALID_MINIMAL.replace("version = 1", "version = 0"),
-        None
-    )
-    .is_err());
+    assert!(parse_interface(&VALID_MINIMAL.replace("version = 1", "version = 0"), None).is_err());
     // stem mismatch
     assert!(parse_interface(VALID_MINIMAL, Some("com.albox.system.other")).is_err());
     // invalid service id
@@ -328,7 +341,9 @@ errors = ["Bad"]
 
 #[test]
 fn identifier_validation_and_keyword_escaping() {
-    for bad in ["_", "fooBar", "a__b", "1abc", "a-b", "self", "super", "crate"] {
+    for bad in [
+        "_", "fooBar", "a__b", "1abc", "a-b", "self", "super", "crate",
+    ] {
         let src = format!(
             r#"
 schema = 1
@@ -340,7 +355,10 @@ version = 1
         );
         let iface = parse_interface(&src, None).unwrap();
         let err = generate_rust(&iface).unwrap_err();
-        assert!(matches!(err, CodegenError::Ident(_)), "bad={bad}, got={err:?}");
+        assert!(
+            matches!(err, CodegenError::Ident(_)),
+            "bad={bad}, got={err:?}"
+        );
     }
 
     // `type` rawable keyword emits r#type with #[serde(rename = "type")].
@@ -578,7 +596,10 @@ data = { type = "any" }
         );
         let iface = parse_interface(&src, None).unwrap();
         let err = generate_rust(&iface).unwrap_err();
-        assert!(matches!(err, CodegenError::Ident(_)), "tag={tag}, got={err:?}");
+        assert!(
+            matches!(err, CodegenError::Ident(_)),
+            "tag={tag}, got={err:?}"
+        );
     }
     // Service prefix starting with a digit (com.albox.system.1abc)
     let digit_svc = parse_interface(
@@ -586,14 +607,20 @@ data = { type = "any" }
         None,
     )
     .unwrap();
-    assert!(matches!(generate_rust(&digit_svc), Err(CodegenError::Ident(_))));
+    assert!(matches!(
+        generate_rust(&digit_svc),
+        Err(CodegenError::Ident(_))
+    ));
     // Server trait name collision: service com.albox.system.ping-reply + reply field `server` object
     let server_collision = parse_interface(
         "schema = 1\nservice = \"com.albox.system.ping-reply\"\nversion = 1\n[requests.ping.reply]\nserver = { type = \"object\", fields = { x = { type = \"string\" } } }\n",
         None,
     )
     .unwrap();
-    assert!(matches!(generate_rust(&server_collision), Err(CodegenError::Collision(_))));
+    assert!(matches!(
+        generate_rust(&server_collision),
+        Err(CodegenError::Collision(_))
+    ));
 }
 
 #[test]

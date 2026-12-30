@@ -441,8 +441,12 @@ impl BusClient {
                 return Err(error.into());
             }
         }
-        match crate::frame::recv_message_with(&mut self.reader, &self.stream, MAX_REPLY_LEN, deadline)
-        {
+        match crate::frame::recv_message_with(
+            &mut self.reader,
+            &self.stream,
+            MAX_REPLY_LEN,
+            deadline,
+        ) {
             Ok(got) => Ok(got),
             Err(Error::Timeout) => Err(Error::Timeout),
             Err(error) => {
@@ -691,55 +695,138 @@ mod tests {
         rep.from = Some("peer".into());
         rep.fd = true;
         let server = std::thread::spawn(move || {
-            let _ = recv_message(&server_stream, MAX_REQUEST_LEN, Deadline::after(Duration::from_secs(1))).unwrap();
-            send_message(&server_stream, ev, MAX_REPLY_LEN, Some(ev_a.as_fd()), Deadline::after(Duration::from_secs(1))).unwrap();
-            send_message(&server_stream, rep, MAX_REPLY_LEN, Some(rep_a.as_fd()), Deadline::after(Duration::from_secs(1))).unwrap();
+            let _ = recv_message(
+                &server_stream,
+                MAX_REQUEST_LEN,
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
+            send_message(
+                &server_stream,
+                ev,
+                MAX_REPLY_LEN,
+                Some(ev_a.as_fd()),
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
+            send_message(
+                &server_stream,
+                rep,
+                MAX_REPLY_LEN,
+                Some(rep_a.as_fd()),
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
             drop(ev_a);
             drop(rep_a);
-            let _ = recv_message(&server_stream, MAX_REQUEST_LEN, Deadline::after(Duration::from_secs(1))).unwrap();
+            let _ = recv_message(
+                &server_stream,
+                MAX_REQUEST_LEN,
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
             let (ev2_a, mut ev2_b) = UnixStream::pair().unwrap();
             let mut ev2 = Message::new(Kind::Event, 0, "ev2", json!({})).with_to("test");
             ev2.fd = true;
             let mut rep2 = Message::new(Kind::Reply, 2, "op", json!({}));
             rep2.from = Some("peer".into());
-            send_message(&server_stream, ev2, MAX_REPLY_LEN, Some(ev2_a.as_fd()), Deadline::after(Duration::from_secs(1))).unwrap();
-            send_message(&server_stream, rep2, MAX_REPLY_LEN, None, Deadline::after(Duration::from_secs(1))).unwrap();
+            send_message(
+                &server_stream,
+                ev2,
+                MAX_REPLY_LEN,
+                Some(ev2_a.as_fd()),
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
+            send_message(
+                &server_stream,
+                rep2,
+                MAX_REPLY_LEN,
+                None,
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
             drop(ev2_a);
-            ev2_b.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            ev2_b
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
             let mut b = [0u8; 1];
-            assert_eq!(ev2_b.read(&mut b).unwrap(), 0, "expected ev2 EOF after recv() drops queued fd");
+            assert_eq!(
+                ev2_b.read(&mut b).unwrap(),
+                0,
+                "expected ev2 EOF after recv() drops queued fd"
+            );
 
-            let _ = recv_message(&server_stream, MAX_REQUEST_LEN, Deadline::after(Duration::from_secs(1))).unwrap();
+            let _ = recv_message(
+                &server_stream,
+                MAX_REQUEST_LEN,
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
             let (rep3_a, mut rep3_b) = UnixStream::pair().unwrap();
             let mut rep3 = Message::new(Kind::Reply, 3, "op", json!({}));
             rep3.from = Some("peer".into());
             rep3.fd = true;
-            send_message(&server_stream, rep3, MAX_REPLY_LEN, Some(rep3_a.as_fd()), Deadline::after(Duration::from_secs(1))).unwrap();
+            send_message(
+                &server_stream,
+                rep3,
+                MAX_REPLY_LEN,
+                Some(rep3_a.as_fd()),
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
             drop(rep3_a);
-            rep3_b.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-            assert_eq!(rep3_b.read(&mut b).unwrap(), 0, "expected rep3 EOF after request() drops fd");
+            rep3_b
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            assert_eq!(
+                rep3_b.read(&mut b).unwrap(),
+                0,
+                "expected rep3 EOF after request() drops fd"
+            );
         });
-        let got_rep = client.request_with_fd("peer", "op", json!({}), Duration::from_secs(1)).unwrap();
+        let got_rep = client
+            .request_with_fd("peer", "op", json!({}), Duration::from_secs(1))
+            .unwrap();
         assert!(got_rep.fd.is_some());
         drop(got_rep.fd);
         let mut buf = [0u8; 1];
-        rep_b.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        rep_b
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
         assert_eq!(rep_b.read(&mut buf).unwrap(), 0);
 
         let got_ev = client.recv_received(Duration::from_millis(500)).unwrap();
         assert_eq!(got_ev.message.op, "ev");
         assert!(got_ev.fd.is_some());
         drop(got_ev.fd);
-        ev_b.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        ev_b.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
         assert_eq!(ev_b.read(&mut buf).unwrap(), 0);
 
-        client.request("peer", "op", json!({}), Duration::from_secs(1)).unwrap();
+        client
+            .request("peer", "op", json!({}), Duration::from_secs(1))
+            .unwrap();
         let err = client.recv(Duration::from_millis(500)).unwrap_err();
-        assert!(matches!(err, Error::FdMismatch { marked: true, attached: true }));
+        assert!(matches!(
+            err,
+            Error::FdMismatch {
+                marked: true,
+                attached: true
+            }
+        ));
         assert!(!client.closed);
 
-        let err3 = client.request("peer", "op", json!({}), Duration::from_secs(1)).unwrap_err();
-        assert!(matches!(err3, Error::FdMismatch { marked: true, attached: true }));
+        let err3 = client
+            .request("peer", "op", json!({}), Duration::from_secs(1))
+            .unwrap_err();
+        assert!(matches!(
+            err3,
+            Error::FdMismatch {
+                marked: true,
+                attached: true
+            }
+        ));
         assert!(!client.closed);
         server.join().unwrap();
     }
@@ -762,25 +849,62 @@ mod tests {
         stale.from = Some("peer".into());
         stale.fd = true;
         let (stale_err_a, mut stale_err_b) = UnixStream::pair().unwrap();
-        let mut stale_err = Message::new(Kind::Error, 998, "old", json!({"code": "x", "message": "y"}));
+        let mut stale_err = Message::new(
+            Kind::Error,
+            998,
+            "old",
+            json!({"code": "x", "message": "y"}),
+        );
         stale_err.from = Some("peer".into());
         stale_err.fd = true;
         let server = std::thread::spawn(move || {
-            let _ = recv_message(&server_stream, MAX_REQUEST_LEN, Deadline::after(Duration::from_secs(1))).unwrap();
-            send_message(&server_stream, stale, MAX_REPLY_LEN, Some(stale_a.as_fd()), Deadline::after(Duration::from_secs(1))).unwrap();
-            send_message(&server_stream, stale_err, MAX_REPLY_LEN, Some(stale_err_a.as_fd()), Deadline::after(Duration::from_secs(1))).unwrap();
+            let _ = recv_message(
+                &server_stream,
+                MAX_REQUEST_LEN,
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
+            send_message(
+                &server_stream,
+                stale,
+                MAX_REPLY_LEN,
+                Some(stale_a.as_fd()),
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
+            send_message(
+                &server_stream,
+                stale_err,
+                MAX_REPLY_LEN,
+                Some(stale_err_a.as_fd()),
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
             drop(stale_a);
             drop(stale_err_a);
             let mut rep = Message::new(Kind::Reply, 1, "op", json!({"ok": true}));
             rep.from = Some("peer".into());
-            send_message(&server_stream, rep, MAX_REPLY_LEN, None, Deadline::after(Duration::from_secs(1))).unwrap();
+            send_message(
+                &server_stream,
+                rep,
+                MAX_REPLY_LEN,
+                None,
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
         });
-        let got = client.request("peer", "op", json!({}), Duration::from_secs(1)).unwrap();
+        let got = client
+            .request("peer", "op", json!({}), Duration::from_secs(1))
+            .unwrap();
         assert_eq!(got.id, 1);
         let mut buf = [0u8; 1];
-        stale_b.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        stale_b
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
         assert_eq!(stale_b.read(&mut buf).unwrap(), 0);
-        stale_err_b.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        stale_err_b
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
         assert_eq!(stale_err_b.read(&mut buf).unwrap(), 0);
         assert!(client.inbound.is_empty());
         assert!(client.recv_received(Duration::from_millis(50)).is_err());
@@ -971,12 +1095,22 @@ mod tests {
         let server = std::thread::spawn(move || {
             // Connection #1: valid hello reply, then EOF.
             let (s1, _) = listener.accept().unwrap();
-            let req = recv_message(&s1, MAX_REQUEST_LEN, Deadline::after(Duration::from_secs(1)))
-                .unwrap();
+            let req = recv_message(
+                &s1,
+                MAX_REQUEST_LEN,
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
             assert_eq!(req.message.id, 1);
             let reply = Message::new(Kind::Reply, 1, "hello", json!({"id": "test"}));
-            send_message(&s1, reply, MAX_REPLY_LEN, None, Deadline::after(Duration::from_secs(1)))
-                .unwrap();
+            send_message(
+                &s1,
+                reply,
+                MAX_REPLY_LEN,
+                None,
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
             drop(s1);
 
             // Connection #2 and #3: expect 0 bytes written before client drops on uid mismatch.
@@ -995,7 +1129,10 @@ mod tests {
         assert_eq!(bus.expected_uid(), uid);
         assert_eq!(bus.ensure_connected().unwrap(), ConnectState::Connected);
         assert_eq!(bus.generation(), 1);
-        assert!(matches!(bus.recv(Duration::from_secs(1)), Err(Error::Closed)));
+        assert!(matches!(
+            bus.recv(Duration::from_secs(1)),
+            Err(Error::Closed)
+        ));
         assert!(!bus.is_connected());
 
         bus.expected_uid = uid.wrapping_add(1);
@@ -1061,7 +1198,10 @@ mod tests {
             bus.reply_with_fd(g, &msg, Value::Null, None),
             Err(Error::Closed)
         ));
-        assert!(matches!(bus.reply(g, &msg, Value::Null), Err(Error::Closed)));
+        assert!(matches!(
+            bus.reply(g, &msg, Value::Null),
+            Err(Error::Closed)
+        ));
         assert!(matches!(
             bus.reply_error(g, &msg, "code", "msg"),
             Err(Error::Closed)
