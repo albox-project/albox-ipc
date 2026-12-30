@@ -66,6 +66,33 @@ items = { type = "array", items = { type = "object", bogus = 1, fields = { id = 
 }
 
 #[test]
+fn reply_fd_defaults_false_accepts_true_and_rejects_non_bool() {
+    let iface = parse_interface(VALID_MINIMAL, Some("com.albox.system.demo")).unwrap();
+    assert!(!iface.requests["ping"].reply_fd);
+
+    let with_true = r#"
+schema = 1
+service = "com.albox.system.demo"
+version = 1
+
+[requests.ping]
+reply_fd = true
+"#;
+    let iface_true = parse_interface(with_true, Some("com.albox.system.demo")).unwrap();
+    assert!(iface_true.requests["ping"].reply_fd);
+
+    let with_non_bool = r#"
+schema = 1
+service = "com.albox.system.demo"
+version = 1
+
+[requests.ping]
+reply_fd = "yes"
+"#;
+    assert!(parse_interface(with_non_bool, Some("com.albox.system.demo")).is_err());
+}
+
+#[test]
 fn empty_requests_is_rejected() {
     let src = r#"
 schema = 1

@@ -38,6 +38,8 @@ pub struct RequestSpec {
     #[serde(default)]
     pub strict_request: bool,
     #[serde(default)]
+    pub reply_fd: bool,
+    #[serde(default)]
     pub errors: Vec<String>,
     #[serde(default)]
     pub payload: BTreeMap<String, FieldSpec>,

@@ -14,3 +14,26 @@ id = { type = "string" }
 
 [requests.hello.reply]
 id = { type = "string" }
+
+[requests.watch_peer]
+summary = "Query whether a peer id is connected and subscribe to its bind/disconnect transitions"
+auth_note = "Allowed for root and com.albox.system.* only; enforced directly by broker, no ACL file; max 64 distinct watched ids per peer"
+strict_request = false
+errors = ["bad_envelope", "permission_denied", "too_many_pending"]
+
+[requests.watch_peer.payload]
+id = { type = "string" }
+
+[requests.watch_peer.reply]
+present = { type = "bool" }
+instance_id = { type = "uint" }
+
+[events.peer_state]
+summary = "Emitted to watchers when a watched peer binds or disconnects"
+subscribed_via = "watch_peer"
+wrapped = false
+
+[events.peer_state.payload]
+id = { type = "string" }
+present = { type = "bool" }
+instance_id = { type = "uint" }

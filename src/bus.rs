@@ -1,10 +1,10 @@
 use crate::{
-    peer_credentials, recv_message, send_message, Deadline, Error, Kind, Message, Result,
+    peer_credentials, recv_message, send_message, Deadline, Error, Kind, Message, Received, Result,
     MAX_REPLY_LEN, MAX_REQUEST_LEN,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -229,6 +229,21 @@ impl ReconnectingBus {
         }
     }
 
+    pub fn request_with_fd(
+        &mut self,
+        to: &str,
+        op: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Received> {
+        let res = match self.client.as_mut() {
+            Some(c) => c.request_with_fd(to, op, payload, timeout),
+            None => return Err(Error::Closed),
+        };
+        self.cleanup_if_closed();
+        res
+    }
+
     pub fn request(
         &mut self,
         to: &str,
@@ -244,6 +259,15 @@ impl ReconnectingBus {
         res
     }
 
+    pub fn recv_received(&mut self, timeout: Duration) -> Result<(u64, Received)> {
+        let res = match self.client.as_mut() {
+            Some(c) => c.recv_received(timeout),
+            None => return Err(Error::Closed),
+        };
+        self.cleanup_if_closed();
+        res.map(|r| (self.generation, r))
+    }
+
     pub fn recv(&mut self, timeout: Duration) -> Result<(u64, Message)> {
         let res = match self.client.as_mut() {
             Some(c) => c.recv(timeout),
@@ -253,13 +277,27 @@ impl ReconnectingBus {
         res.map(|m| (self.generation, m))
     }
 
-    pub fn reply(&mut self, req_generation: u64, req: &Message, payload: Value) -> Result<()> {
+    pub fn reply_with_fd(
+        &mut self,
+        req_generation: u64,
+        req: &Message,
+        payload: Value,
+        fd: Option<BorrowedFd<'_>>,
+    ) -> Result<()> {
         if self.client.is_none() || req_generation != self.generation {
             return Err(Error::Closed);
         }
-        let res = self.client.as_mut().unwrap().reply(req, payload);
+        let res = self
+            .client
+            .as_mut()
+            .unwrap()
+            .reply_with_fd(req, payload, fd);
         self.cleanup_if_closed();
         res
+    }
+
+    pub fn reply(&mut self, req_generation: u64, req: &Message, payload: Value) -> Result<()> {
+        self.reply_with_fd(req_generation, req, payload, None)
     }
 
     pub fn reply_error(
@@ -291,7 +329,7 @@ pub struct BusClient {
     stream: UnixStream,
     id: String,
     next: u64,
-    inbound: VecDeque<Message>,
+    inbound: VecDeque<Received>,
     reader: crate::frame::FrameReader,
     closed: bool,
 }
@@ -318,13 +356,13 @@ impl BusClient {
     pub fn id(&self) -> &str {
         &self.id
     }
-    pub fn request(
+    pub fn request_with_fd(
         &mut self,
         to: &str,
         op: &str,
         payload: Value,
         timeout: Duration,
-    ) -> Result<Message> {
+    ) -> Result<Received> {
         self.ensure_open()?;
         let id = self.next;
         self.next += 1;
@@ -341,7 +379,8 @@ impl BusClient {
         }
         let dl = Deadline::after(timeout);
         loop {
-            let m = self.receive(dl)?;
+            let r = self.receive(dl)?;
+            let m = &r.message;
             if m.kind == Kind::Reply || m.kind == Kind::Error {
                 if m.id == id
                     && ((m.kind == Kind::Error
@@ -350,32 +389,48 @@ impl BusClient {
                         || m.from.as_deref() == Some(to))
                 {
                     if m.kind == Kind::Error {
-                        return Err(remote(&m));
+                        let err = remote(m);
+                        drop(r.fd);
+                        return Err(err);
                     }
-                    return Ok(m);
+                    return Ok(r);
                 } else {
+                    drop(r.fd);
                     continue;
                 }
             }
-            self.queue(m)?
+            self.queue(r)?
         }
     }
-    pub fn recv(&mut self, timeout: Duration) -> Result<Message> {
+    pub fn request(
+        &mut self,
+        to: &str,
+        op: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Message> {
+        self.request_with_fd(to, op, payload, timeout)
+            .and_then(expect_no_fd)
+    }
+    pub fn recv_received(&mut self, timeout: Duration) -> Result<Received> {
         self.ensure_open()?;
-        if let Some(m) = self.inbound.pop_front() {
-            return Ok(m);
+        if let Some(r) = self.inbound.pop_front() {
+            return Ok(r);
         }
         self.receive(Deadline::after(timeout))
     }
-    fn queue(&mut self, m: Message) -> Result<()> {
+    pub fn recv(&mut self, timeout: Duration) -> Result<Message> {
+        self.recv_received(timeout).and_then(expect_no_fd)
+    }
+    fn queue(&mut self, r: Received) -> Result<()> {
         if self.inbound.len() >= 256 {
             self.close();
             return Err(Error::Closed);
         }
-        self.inbound.push_back(m);
+        self.inbound.push_back(r);
         Ok(())
     }
-    fn receive(&mut self, deadline: Deadline) -> Result<Message> {
+    fn receive(&mut self, deadline: Deadline) -> Result<Received> {
         self.ensure_open()?;
         let wait = deadline.remaining()?;
         match wait_readable(&self.stream, wait) {
@@ -388,7 +443,7 @@ impl BusClient {
         }
         match crate::frame::recv_message_with(&mut self.reader, &self.stream, MAX_REPLY_LEN, deadline)
         {
-            Ok(got) => Ok(got.message),
+            Ok(got) => Ok(got),
             Err(Error::Timeout) => Err(Error::Timeout),
             Err(error) => {
                 self.close();
@@ -409,13 +464,18 @@ impl BusClient {
         self.reader.clear();
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
-    fn send(&mut self, message: Message, max: usize) -> Result<()> {
+    fn send_with_fd(
+        &mut self,
+        message: Message,
+        max: usize,
+        fd: Option<BorrowedFd<'_>>,
+    ) -> Result<()> {
         self.ensure_open()?;
         match send_message(
             &self.stream,
             message,
             max,
-            None,
+            fd,
             Deadline::after(Duration::from_secs(1)),
         ) {
             Ok(()) => Ok(()),
@@ -425,10 +485,21 @@ impl BusClient {
             }
         }
     }
-    pub fn reply(&mut self, req: &Message, payload: Value) -> Result<()> {
+    fn send(&mut self, message: Message, max: usize) -> Result<()> {
+        self.send_with_fd(message, max, None)
+    }
+    pub fn reply_with_fd(
+        &mut self,
+        req: &Message,
+        payload: Value,
+        fd: Option<BorrowedFd<'_>>,
+    ) -> Result<()> {
         let mut m = Message::new(Kind::Reply, req.id, &req.op, payload);
         m.to = req.from.clone();
-        self.send(m, MAX_REPLY_LEN)
+        self.send_with_fd(m, MAX_REPLY_LEN, fd)
+    }
+    pub fn reply(&mut self, req: &Message, payload: Value) -> Result<()> {
+        self.reply_with_fd(req, payload, None)
     }
     pub fn reply_error(&mut self, req: &Message, code: &str, msg: &str) -> Result<()> {
         let mut m = Message::new(
@@ -445,6 +516,18 @@ impl BusClient {
         self.send(m, MAX_REPLY_LEN)
     }
 }
+fn expect_no_fd(r: Received) -> Result<Message> {
+    if r.fd.is_some() {
+        let marked = r.message.fd;
+        drop(r.fd);
+        return Err(Error::FdMismatch {
+            marked,
+            attached: true,
+        });
+    }
+    Ok(r.message)
+}
+
 fn wait_readable(stream: &UnixStream, timeout: Duration) -> std::io::Result<bool> {
     let started = Instant::now();
     loop {
@@ -581,9 +664,127 @@ mod tests {
         assert!(!client.closed);
 
         server_stream.write_all(&frame[1..]).unwrap();
-        let got = client.recv(Duration::from_millis(500)).unwrap();
-        assert_eq!(got, msg);
+        let got = client.recv_received(Duration::from_millis(500)).unwrap();
+        assert_eq!(got.message, msg);
+        assert!(got.fd.is_some());
         assert!(!client.closed);
+    }
+
+    #[test]
+    fn queued_event_preserves_fd_and_recv_rejects_it() {
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut client = BusClient {
+            stream: client_stream,
+            id: "test".into(),
+            next: 1,
+            inbound: VecDeque::new(),
+            reader: crate::frame::FrameReader::default(),
+            closed: false,
+        };
+        let (ev_a, mut ev_b) = UnixStream::pair().unwrap();
+        let mut ev = Message::new(Kind::Event, 0, "ev", json!({})).with_to("test");
+        ev.fd = true;
+        let (rep_a, mut rep_b) = UnixStream::pair().unwrap();
+        let mut rep = Message::new(Kind::Reply, 1, "op", json!({"ok": true}));
+        rep.from = Some("peer".into());
+        rep.fd = true;
+        let server = std::thread::spawn(move || {
+            let _ = recv_message(&server_stream, MAX_REQUEST_LEN, Deadline::after(Duration::from_secs(1))).unwrap();
+            send_message(&server_stream, ev, MAX_REPLY_LEN, Some(ev_a.as_fd()), Deadline::after(Duration::from_secs(1))).unwrap();
+            send_message(&server_stream, rep, MAX_REPLY_LEN, Some(rep_a.as_fd()), Deadline::after(Duration::from_secs(1))).unwrap();
+            drop(ev_a);
+            drop(rep_a);
+            let _ = recv_message(&server_stream, MAX_REQUEST_LEN, Deadline::after(Duration::from_secs(1))).unwrap();
+            let (ev2_a, mut ev2_b) = UnixStream::pair().unwrap();
+            let mut ev2 = Message::new(Kind::Event, 0, "ev2", json!({})).with_to("test");
+            ev2.fd = true;
+            let mut rep2 = Message::new(Kind::Reply, 2, "op", json!({}));
+            rep2.from = Some("peer".into());
+            send_message(&server_stream, ev2, MAX_REPLY_LEN, Some(ev2_a.as_fd()), Deadline::after(Duration::from_secs(1))).unwrap();
+            send_message(&server_stream, rep2, MAX_REPLY_LEN, None, Deadline::after(Duration::from_secs(1))).unwrap();
+            drop(ev2_a);
+            ev2_b.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            let mut b = [0u8; 1];
+            assert_eq!(ev2_b.read(&mut b).unwrap(), 0, "expected ev2 EOF after recv() drops queued fd");
+
+            let _ = recv_message(&server_stream, MAX_REQUEST_LEN, Deadline::after(Duration::from_secs(1))).unwrap();
+            let (rep3_a, mut rep3_b) = UnixStream::pair().unwrap();
+            let mut rep3 = Message::new(Kind::Reply, 3, "op", json!({}));
+            rep3.from = Some("peer".into());
+            rep3.fd = true;
+            send_message(&server_stream, rep3, MAX_REPLY_LEN, Some(rep3_a.as_fd()), Deadline::after(Duration::from_secs(1))).unwrap();
+            drop(rep3_a);
+            rep3_b.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            assert_eq!(rep3_b.read(&mut b).unwrap(), 0, "expected rep3 EOF after request() drops fd");
+        });
+        let got_rep = client.request_with_fd("peer", "op", json!({}), Duration::from_secs(1)).unwrap();
+        assert!(got_rep.fd.is_some());
+        drop(got_rep.fd);
+        let mut buf = [0u8; 1];
+        rep_b.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        assert_eq!(rep_b.read(&mut buf).unwrap(), 0);
+
+        let got_ev = client.recv_received(Duration::from_millis(500)).unwrap();
+        assert_eq!(got_ev.message.op, "ev");
+        assert!(got_ev.fd.is_some());
+        drop(got_ev.fd);
+        ev_b.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        assert_eq!(ev_b.read(&mut buf).unwrap(), 0);
+
+        client.request("peer", "op", json!({}), Duration::from_secs(1)).unwrap();
+        let err = client.recv(Duration::from_millis(500)).unwrap_err();
+        assert!(matches!(err, Error::FdMismatch { marked: true, attached: true }));
+        assert!(!client.closed);
+
+        let err3 = client.request("peer", "op", json!({}), Duration::from_secs(1)).unwrap_err();
+        assert!(matches!(err3, Error::FdMismatch { marked: true, attached: true }));
+        assert!(!client.closed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stale_reply_fd_is_discarded_not_queued() {
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut client = BusClient {
+            stream: client_stream,
+            id: "test".into(),
+            next: 1,
+            inbound: VecDeque::new(),
+            reader: crate::frame::FrameReader::default(),
+            closed: false,
+        };
+        let (stale_a, mut stale_b) = UnixStream::pair().unwrap();
+        let mut stale = Message::new(Kind::Reply, 999, "old", json!({}));
+        stale.from = Some("peer".into());
+        stale.fd = true;
+        let (stale_err_a, mut stale_err_b) = UnixStream::pair().unwrap();
+        let mut stale_err = Message::new(Kind::Error, 998, "old", json!({"code": "x", "message": "y"}));
+        stale_err.from = Some("peer".into());
+        stale_err.fd = true;
+        let server = std::thread::spawn(move || {
+            let _ = recv_message(&server_stream, MAX_REQUEST_LEN, Deadline::after(Duration::from_secs(1))).unwrap();
+            send_message(&server_stream, stale, MAX_REPLY_LEN, Some(stale_a.as_fd()), Deadline::after(Duration::from_secs(1))).unwrap();
+            send_message(&server_stream, stale_err, MAX_REPLY_LEN, Some(stale_err_a.as_fd()), Deadline::after(Duration::from_secs(1))).unwrap();
+            drop(stale_a);
+            drop(stale_err_a);
+            let mut rep = Message::new(Kind::Reply, 1, "op", json!({"ok": true}));
+            rep.from = Some("peer".into());
+            send_message(&server_stream, rep, MAX_REPLY_LEN, None, Deadline::after(Duration::from_secs(1))).unwrap();
+        });
+        let got = client.request("peer", "op", json!({}), Duration::from_secs(1)).unwrap();
+        assert_eq!(got.id, 1);
+        let mut buf = [0u8; 1];
+        stale_b.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        assert_eq!(stale_b.read(&mut buf).unwrap(), 0);
+        stale_err_b.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        assert_eq!(stale_err_b.read(&mut buf).unwrap(), 0);
+        assert!(client.inbound.is_empty());
+        assert!(client.recv_received(Duration::from_millis(50)).is_err());
+        server.join().unwrap();
     }
 
     #[test]
@@ -837,7 +1038,15 @@ mod tests {
         let g = bus.generation();
         let msg = Message::new(Kind::Request, 1, "op", Value::Null);
         assert!(matches!(
+            bus.request_with_fd("peer", "op", Value::Null, Duration::from_millis(10)),
+            Err(Error::Closed)
+        ));
+        assert!(matches!(
             bus.request("peer", "op", Value::Null, Duration::from_millis(10)),
+            Err(Error::Closed)
+        ));
+        assert!(matches!(
+            bus.recv_received(Duration::from_millis(10)),
             Err(Error::Closed)
         ));
         assert!(matches!(
@@ -846,6 +1055,10 @@ mod tests {
         ));
         assert!(matches!(
             bus.send_event("peer", "ev", Value::Null),
+            Err(Error::Closed)
+        ));
+        assert!(matches!(
+            bus.reply_with_fd(g, &msg, Value::Null, None),
             Err(Error::Closed)
         ));
         assert!(matches!(bus.reply(g, &msg, Value::Null), Err(Error::Closed)));

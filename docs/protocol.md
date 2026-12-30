@@ -74,7 +74,9 @@ connection immediately without sending bytes or retrying and return
 the listener's effective UID at `listen()`. A new peer must first send a
 `hello` request to `com.albox.system.ipc-broker` with payload `{"id":"..."}`.
 The broker verifies `root` using SO_PEERCRED or a daemon using its trusted identity
-file and `/proc` executable identity. App ids have the form
+file (`cred.pid > 0 && cred.uid == entry.uid` and `/proc/<pid>/stat` `starttime`
+liveness check; no `/proc/<pid>/exe` readlink, requiring unique UIDs across
+`identity.d` and the broker uid). App ids have the form
 `com.albox.app.<name>` (non-empty lowercase ASCII letters, digits or hyphens; at
 most 64 bytes total). The broker asks `com.albox.system.dispatcher` with an
 `identify_pid` request containing the peer pid, from
@@ -89,10 +91,32 @@ broker replies with the bound id.
 
 Requests are addressed with `to`; the broker stamps `from`, replaces request ids,
 and maps replies back to the caller's id. An unavailable target fails immediately.
-The broker has no broadcast, subscriptions, persistence, policy or fd passing.
+The broker has no broadcast or persistence, and supports opt-in `reply_fd`
+forwarding for policy-allowed replies plus `watch_peer` / `peer_state` for
+`root` and `com.albox.system.*`.
 It permits 64 connections, 16 simultaneous unbound peers, and 64 pending requests
 per caller. Requests remain limited to 4 KiB and received replies/events to 64 KiB.
-Frames with descriptors are refused. Identity files must be regular, owned by the
+Only a matched `Kind::Reply` for a request whose interface sets `reply_fd = true`
+(when policy is enabled) may carry 1 `SCM_RIGHTS` fd. Without policy, all fds are
+refused (`fd_not_allowed`). `hello`, `Kind::Request`, `Kind::Event`, `Kind::Error`,
+unmatched replies, and `Waiter::Broker` replies drop any attached fd. The broker
+owns the `OwnedFd` on the sender's connection-thread stack and closes its copy on
+success and every error; it never stores an fd in `State::pending` or any shared
+queue. Before `sendmsg` with an fd, the broker checks `TIOCOUTQ` (`SIOCOUTQ` alias)
+under the target's write lock; on error or `>= max_target_outq_bytes` (default
+`4096`), it drops the fd, records a `fd_limit` drop note, and replies `fd_limit` to
+the caller without closing the caller socket. Post-byte-0 `sendmsg` failures
+(`ETOOMANYREFS`, `ENOBUFS`, timeout, I/O) shut down only the target socket.
+
+`watch_peer` is restricted to `root` and `com.albox.system.*` (apps receive
+`permission_denied`) and capped at 64 distinct watched ids per peer
+(`too_many_pending`; re-watching an already-watched id is idempotent). It returns
+`{ present, instance_id }` (`instance_id` is monotonic `>= 1` per `hello` bind, or
+`0` when absent). On bind/disconnect the broker emits bare `peer_state` events
+`{ id, present, instance_id }` with `from == "com.albox.system.ipc-broker"`;
+delivery order across threads is not guaranteed, so consumers must verify `from`,
+track `(highest_instance_id, present)` per watched `id`, and reset on reconnect.
+Watcher registrations are cleaned up on disconnect. Identity files must be regular, owned by the
 configured trusted owner and not group/other writable. Without the flags
 `--interface-dir DIR --acl-dir DIR`, this is an identity gate, not authorization;
 the broker does not decide which bound service may call another. With both flags
@@ -103,7 +127,7 @@ parsing.
 The unauthenticated pre-hello connection flood is bounded by the connection limits.
 
 Broker errors are `identity_refused`, `id_in_use`, `bad_envelope`,
-`target_unavailable`, `fd_not_allowed`, `too_large`, `too_many_pending`,
+`target_unavailable`, `fd_not_allowed`, `fd_limit`, `too_large`, `too_many_pending`,
 `unknown_op`, and `permission_denied`. Pre-hello peers are limited to 16 (64 total); each caller may hold
 64 pending requests. A local client can still consume those unbound slots briefly,
 so a hello flood can delay new peers by a timeout window; application isolation is
@@ -114,10 +138,9 @@ exposure as C1's two-second pre-hello deadline.
 **Trust.** Daemon and app starttime is read at verification time, not at accept.
 A peer that exits after hello whose pid is reused by the claimed process before
 verification could pass; this needs a pid wrap within about one second and is a
-residual risk shared with C1. A daemon hello also checks its uid and executable
-path at bind time only. A same-uid process can pass a connected descriptor to a
-child that subsequently execs, so executable verification is not stronger than
-the uid boundary. Without the flags, the broker supplies identity routing, not
+residual risk shared with C1. A daemon hello checks `cred.pid > 0 && cred.uid == entry.uid` and `/proc/<pid>/stat`
+`starttime` at bind time only (no `/proc/<pid>/exe` readlink; unique UIDs are
+required across `identity.d` and the broker uid). Without the flags, the broker supplies identity routing, not
 per-service authorization; with `--interface-dir DIR --acl-dir DIR`, it adds
 coarse caller/event ACLs, while per-key ACLs and live launcher authorization
 stay in the services.
@@ -126,7 +149,14 @@ A broker closes connections on EOF and during process exit. It accepts idle peer
 a frame that has started must complete within the two-second frame deadline.
 
 
-The bus client treats a full inbound queue or terminal stream/protocol error as
+The bus client preserves received `OwnedFd`s in `inbound: VecDeque<Received>`
+for queued `Request`/`Event` frames only; stale `Reply`/`Error` frames are
+discarded immediately with any attached fd dropped. `request_with_fd`,
+`recv_received`, and `reply_with_fd` expose fd handling on both `BusClient` and
+`ReconnectingBus`; callers receiving fd replies must use `recv_received()` /
+`request_with_fd()` because `recv()` and `request()` drop unexpected fds and
+return `Err(Error::FdMismatch { .. })` while keeping the stream open.
+It treats a full inbound queue or terminal stream/protocol error as
 closed: it clears queued messages and any buffered partial frame, closes the
 stream, and returns `Closed` on subsequent calls. Any `recv` timeout (idle or
 mid-frame) and `Error::Remote` (such as `target_unavailable`) leave the stream

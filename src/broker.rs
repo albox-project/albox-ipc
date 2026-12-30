@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ pub const DISPATCHER_ID: &str = "com.albox.system.dispatcher";
 pub const BROKER_UID_FILE: &str = "/etc/albox-ipc-broker/broker-uid";
 const MAX_BROKER_UID_BYTES: usize = 32;
 const APP_VERIFY_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_WATCHES_PER_PEER: usize = 64;
 
 /// Read and validate the broker UID from `path`.
 ///
@@ -101,14 +102,16 @@ pub fn read_broker_uid(path: impl AsRef<Path>, expected_owner: u32) -> io::Resul
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrokerOp {
     Hello,
+    WatchPeer,
 }
 
 impl BrokerOp {
-    pub const ALL: &'static [Self] = &[Self::Hello];
+    pub const ALL: &'static [Self] = &[Self::Hello, Self::WatchPeer];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Hello => "hello",
+            Self::WatchPeer => "watch_peer",
         }
     }
 
@@ -131,6 +134,7 @@ pub struct BrokerConfig {
     pub max_connections: usize,
     pub max_unbound: usize,
     pub max_pending_per_caller: usize,
+    pub max_target_outq_bytes: usize,
 }
 impl BrokerConfig {
     pub fn new(socket: impl Into<PathBuf>, identity_dir: impl Into<PathBuf>) -> Self {
@@ -147,6 +151,7 @@ impl BrokerConfig {
             max_connections: 64,
             max_unbound: 16,
             max_pending_per_caller: 64,
+            max_target_outq_bytes: 4096,
         }
     }
 }
@@ -166,11 +171,13 @@ enum Waiter {
 struct Pending {
     waiter: Waiter,
     target: Arc<Peer>,
+    allow_reply_fd: bool,
 }
 struct Peer {
     stream: UnixStream,
     cred: PeerCred,
     id: Mutex<Option<String>>,
+    instance_id: AtomicU64,
     write: Mutex<()>,
     alive: AtomicBool,
     drop_count: AtomicU64,
@@ -179,8 +186,10 @@ struct Peer {
 struct State {
     peers: Mutex<Vec<Arc<Peer>>>,
     ids: Mutex<HashMap<String, Arc<Peer>>>,
+    watchers: Mutex<HashMap<String, Vec<Arc<Peer>>>>,
     pending: Mutex<HashMap<u64, Pending>>,
     next: AtomicU64,
+    next_instance: AtomicU64,
     stop: AtomicBool,
     drop_notes: Mutex<VecDeque<String>>,
     policy: Option<Policy>,
@@ -228,15 +237,7 @@ pub fn load_identities(dir: &Path, owner: u32) -> HashMap<String, Identity> {
 }
 
 pub fn verify_daemon(entry: &Identity, cred: PeerCred, proc: &impl ProcView) -> bool {
-    if cred.pid <= 0 || cred.uid != entry.uid {
-        return false;
-    }
-    let Some(before) = proc.starttime(cred.pid) else {
-        return false;
-    };
-    let exe_matches = proc.exe(cred.pid).as_deref() == Some(entry.exe.as_path());
-    let after = proc.starttime(cred.pid);
-    exe_matches && after == Some(before)
+    cred.pid > 0 && cred.uid == entry.uid && proc.starttime(cred.pid).is_some()
 }
 pub trait ProcView {
     fn exe(&self, pid: i32) -> Option<PathBuf>;
@@ -279,6 +280,7 @@ fn verify_app(claim: &str, cred: PeerCred, state: &State, proc: &impl ProcView) 
         Pending {
             waiter: Waiter::Broker(tx),
             target: dispatcher.clone(),
+            allow_reply_fd: false,
         },
     );
     let mut request = Message::new(Kind::Request, bid, "identify_pid", json!({"pid":cred.pid}))
@@ -350,8 +352,10 @@ impl Broker {
         let state = Arc::new(State {
             peers: Mutex::new(Vec::new()),
             ids: Mutex::new(HashMap::new()),
+            watchers: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
+            next_instance: AtomicU64::new(1),
             stop: AtomicBool::new(false),
             drop_notes: Mutex::new(VecDeque::with_capacity(64)),
             policy,
@@ -382,6 +386,7 @@ impl Broker {
                             stream,
                             cred,
                             id: Mutex::new(None),
+                            instance_id: AtomicU64::new(0),
                             write: Mutex::new(()),
                             alive: AtomicBool::new(true),
                             drop_count: AtomicU64::new(0),
@@ -433,6 +438,16 @@ impl Broker {
             .cloned()
             .collect()
     }
+    #[doc(hidden)]
+    pub fn watcher_count(&self) -> usize {
+        self.state
+            .watchers
+            .lock()
+            .unwrap()
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
 }
 use std::os::unix::fs::PermissionsExt;
 fn readable(stream: &UnixStream, stop: &AtomicBool) -> bool {
@@ -457,6 +472,66 @@ fn readable(stream: &UnixStream, stop: &AtomicBool) -> bool {
 fn send(peer: &Peer, msg: Message, max: usize, timeout: Duration) -> Result<()> {
     let _g = peer.write.lock().unwrap();
     send_message(&peer.stream, msg, max, None, Deadline::after(timeout))
+}
+fn socket_outq_bytes(stream: &UnixStream) -> io::Result<usize> {
+    let mut bytes: libc::c_int = 0;
+    let rc = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut bytes) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(bytes.max(0) as usize)
+    }
+}
+enum SendOutcome {
+    Sent,
+    FdLimit,
+    Failed,
+}
+fn send_with_fd_limit(
+    peer: &Peer,
+    msg: Message,
+    max: usize,
+    fd: OwnedFd,
+    timeout: Duration,
+    max_outq: usize,
+) -> SendOutcome {
+    let _g = peer.write.lock().unwrap();
+    match socket_outq_bytes(&peer.stream) {
+        Ok(n) if n < max_outq => {}
+        _ => {
+            drop(fd);
+            return SendOutcome::FdLimit;
+        }
+    }
+    let res = send_message(&peer.stream, msg, max, Some(fd.as_fd()), Deadline::after(timeout));
+    drop(fd);
+    if res.is_ok() {
+        SendOutcome::Sent
+    } else {
+        SendOutcome::Failed
+    }
+}
+fn emit_peer_state(
+    watchers: Vec<Arc<Peer>>,
+    target_id: &str,
+    present: bool,
+    instance_id: u64,
+    write_timeout: Duration,
+) {
+    for w in watchers {
+        let to = w.id.lock().unwrap().clone();
+        let mut ev = Message::new(
+            Kind::Event,
+            0,
+            "peer_state",
+            json!({ "id": target_id, "present": present, "instance_id": instance_id }),
+        );
+        ev.from = Some(BROKER_ID.to_owned());
+        ev.to = to;
+        if send(&w, ev, MAX_REPLY_LEN, write_timeout).is_err() {
+            let _ = w.stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 fn error(id: u64, op: &str, code: &str, msg: &str) -> Message {
     let mut message = Message::new(Kind::Error, id, op, json!({"code":code,"message":msg}));
@@ -545,12 +620,13 @@ fn connection(
         close_peer(&peer, &state);
         return;
     };
-    if first.fd.is_some() || m.kind != Kind::Request || m.to.as_deref() != Some(BROKER_ID) {
+    if op != BrokerOp::Hello
+        || first.fd.is_some()
+        || m.kind != Kind::Request
+        || m.to.as_deref() != Some(BROKER_ID)
+    {
         close_peer(&peer, &state);
         return;
-    }
-    match op {
-        BrokerOp::Hello => {}
     }
     let Some(id) = m
         .payload
@@ -585,14 +661,18 @@ fn connection(
         close_peer(&peer, &state);
         return;
     }
-    let duplicate = {
+    let (duplicate, instance_id, bind_watchers) = {
         let mut table = state.ids.lock().unwrap();
+        let watchers = state.watchers.lock().unwrap();
         if table.contains_key(&id) {
-            true
+            (true, 0, Vec::new())
         } else {
+            let inst = state.next_instance.fetch_add(1, Ordering::SeqCst);
+            peer.instance_id.store(inst, Ordering::SeqCst);
             table.insert(id.clone(), peer.clone());
             *peer.id.lock().unwrap() = Some(id.clone());
-            false
+            let snap = watchers.get(&id).cloned().unwrap_or_default();
+            (false, inst, snap)
         }
     };
     if duplicate {
@@ -611,6 +691,9 @@ fn connection(
         close_peer(&peer, &state);
         return;
     }
+    if !bind_watchers.is_empty() {
+        emit_peer_state(bind_watchers, &id, true, instance_id, cfg.write_timeout);
+    }
     loop {
         if state.stop.load(Ordering::SeqCst) {
             break;
@@ -628,32 +711,29 @@ fn connection(
             Deadline::after(cfg.frame_timeout),
         );
         let Ok(got) = got else { break };
-        if let Some(fd) = got.fd {
-            drop(fd);
-            if got.message.kind != Kind::Request {
-                drop_note(&state, &peer, "non_request_fd", got.message.id);
-            }
-            if got.message.kind == Kind::Request {
-                let _ = send(
-                    &peer,
-                    error(
-                        got.message.id,
-                        &got.message.op,
-                        "fd_not_allowed",
-                        "file descriptors are not supported",
-                    ),
-                    MAX_REPLY_LEN,
-                    cfg.write_timeout,
-                );
-            }
-            continue;
-        }
         let Some(myid) = peer.id.lock().unwrap().clone() else {
             break;
         };
+        let fd = got.fd;
         let m = got.message;
         match m.kind {
             Kind::Request => {
+                if let Some(fd) = fd {
+                    drop(fd);
+                    drop_note(&state, &peer, "request_fd", m.id);
+                    let _ = send(
+                        &peer,
+                        error(
+                            m.id,
+                            &m.op,
+                            "fd_not_allowed",
+                            "file descriptors are not allowed on requests",
+                        ),
+                        MAX_REPLY_LEN,
+                        cfg.write_timeout,
+                    );
+                    continue;
+                }
                 if m.fd || m.from.is_some() || m.to.is_none() {
                     let _ = send(
                         &peer,
@@ -680,12 +760,90 @@ fn connection(
                 }
                 let to = m.to.clone().unwrap();
                 if to == BROKER_ID {
-                    let _ = send(
-                        &peer,
-                        error(m.id, &m.op, "unknown_op", "unknown broker operation"),
-                        MAX_REPLY_LEN,
-                        cfg.write_timeout,
-                    );
+                    if BrokerOp::parse(&m.op) != Some(BrokerOp::WatchPeer) {
+                        let _ = send(
+                            &peer,
+                            error(m.id, &m.op, "unknown_op", "unknown broker operation"),
+                            MAX_REPLY_LEN,
+                            cfg.write_timeout,
+                        );
+                        continue;
+                    }
+                    if myid != ROOT_ID && !albox_ipc_codegen::schema::is_valid_service_id(&myid) {
+                        drop_policy_note(&state, &peer, "request_denied", m.id, &to, &m.op);
+                        let _ = send(
+                            &peer,
+                            error(m.id, &m.op, "permission_denied", "caller not allowed"),
+                            MAX_REPLY_LEN,
+                            cfg.write_timeout,
+                        );
+                        continue;
+                    }
+                    let Some(target_id) = m.payload.get("id").and_then(Value::as_str).filter(|s| {
+                        *s == ROOT_ID
+                            || albox_ipc_codegen::schema::is_valid_service_id(s)
+                            || valid_app_id(s)
+                    }) else {
+                        let _ = send(
+                            &peer,
+                            error(m.id, &m.op, "bad_envelope", "invalid peer id"),
+                            MAX_REPLY_LEN,
+                            cfg.write_timeout,
+                        );
+                        continue;
+                    };
+                    let res = {
+                        let ids = state.ids.lock().unwrap();
+                        let mut watchers = state.watchers.lock().unwrap();
+                        let already = watchers
+                            .get(target_id)
+                            .is_some_and(|v| v.iter().any(|w| Arc::ptr_eq(w, &peer)));
+                        if !already {
+                            let count = watchers
+                                .values()
+                                .filter(|v| v.iter().any(|w| Arc::ptr_eq(w, &peer)))
+                                .count();
+                            if count >= MAX_WATCHES_PER_PEER {
+                                None
+                            } else {
+                                watchers
+                                    .entry(target_id.to_owned())
+                                    .or_default()
+                                    .push(peer.clone());
+                                let info = match ids.get(target_id) {
+                                    Some(p) => (true, p.instance_id.load(Ordering::SeqCst)),
+                                    None => (false, 0),
+                                };
+                                Some(info)
+                            }
+                        } else {
+                            let info = match ids.get(target_id) {
+                                Some(p) => (true, p.instance_id.load(Ordering::SeqCst)),
+                                None => (false, 0),
+                            };
+                            Some(info)
+                        }
+                    };
+                    match res {
+                        None => {
+                            let _ = send(
+                                &peer,
+                                error(m.id, &m.op, "too_many_pending", "watch limit reached"),
+                                MAX_REPLY_LEN,
+                                cfg.write_timeout,
+                            );
+                        }
+                        Some((present, instance_id)) => {
+                            let mut reply = Message::new(
+                                Kind::Reply,
+                                m.id,
+                                &m.op,
+                                json!({ "present": present, "instance_id": instance_id }),
+                            );
+                            reply.from = Some(BROKER_ID.to_owned());
+                            let _ = send(&peer, reply, MAX_REPLY_LEN, cfg.write_timeout);
+                        }
+                    }
                     continue;
                 }
                 if let Some(policy) = &state.policy {
@@ -747,6 +905,10 @@ fn connection(
                         continue;
                     }
                     bid = state.next.fetch_add(1, Ordering::SeqCst);
+                    let allow_reply_fd = state
+                        .policy
+                        .as_ref()
+                        .is_some_and(|p| p.reply_fd_allowed(&to, &m.op));
                     pending.insert(
                         bid,
                         Pending {
@@ -755,6 +917,7 @@ fn connection(
                                 caller_id: m.id,
                             },
                             target: target.clone(),
+                            allow_reply_fd,
                         },
                     );
                 }
@@ -767,6 +930,7 @@ fn connection(
             }
             Kind::Reply | Kind::Error => {
                 if m.from.is_some() {
+                    drop(fd);
                     drop_note(&state, &peer, "reply_with_from", m.id);
                     continue;
                 }
@@ -781,26 +945,140 @@ fn connection(
                         None
                     }
                 };
-                if p.is_none() {
-                    drop_note(&state, &peer, "reply_unmatched", m.id);
-                }
-                if let Some(p) = p {
-                    match p.waiter {
-                        Waiter::Peer { caller, caller_id } => {
-                            let mut out = m;
-                            out.id = caller_id;
-                            out.from = Some(myid);
-                            if send(&caller, out, MAX_REPLY_LEN, cfg.write_timeout).is_err() {
-                                let _ = caller.stream.shutdown(std::net::Shutdown::Both);
+                let Some(p) = p else {
+                    if fd.is_some() {
+                        drop(fd);
+                        drop_note(&state, &peer, "non_request_fd", m.id);
+                    } else {
+                        drop_note(&state, &peer, "reply_unmatched", m.id);
+                    }
+                    continue;
+                };
+                if let Some(fd) = fd {
+                    if m.kind == Kind::Error {
+                        drop(fd);
+                        drop_note(&state, &peer, "non_request_fd", m.id);
+                        match p.waiter {
+                            Waiter::Peer { caller, caller_id } => {
+                                if send(
+                                    &caller,
+                                    error(
+                                        caller_id,
+                                        &m.op,
+                                        "fd_not_allowed",
+                                        "error reply cannot carry an fd",
+                                    ),
+                                    MAX_REPLY_LEN,
+                                    cfg.write_timeout,
+                                )
+                                .is_err()
+                                {
+                                    let _ = caller.stream.shutdown(std::net::Shutdown::Both);
+                                }
+                            }
+                            Waiter::Broker(tx) => {
+                                let _ = tx.send(error(
+                                    m.id,
+                                    &m.op,
+                                    "fd_not_allowed",
+                                    "error reply cannot carry an fd",
+                                ));
                             }
                         }
+                        continue;
+                    }
+                    match p.waiter {
                         Waiter::Broker(tx) => {
-                            let _ = tx.send(m);
+                            drop(fd);
+                            drop_note(&state, &peer, "non_request_fd", m.id);
+                            let _ = tx.send(error(
+                                m.id,
+                                &m.op,
+                                "fd_not_allowed",
+                                "reply fd not allowed",
+                            ));
                         }
+                        Waiter::Peer { caller, caller_id } => {
+                            if !p.allow_reply_fd {
+                                drop(fd);
+                                drop_note(&state, &peer, "non_request_fd", m.id);
+                                if send(
+                                    &caller,
+                                    error(
+                                        caller_id,
+                                        &m.op,
+                                        "fd_not_allowed",
+                                        "reply fd not allowed",
+                                    ),
+                                    MAX_REPLY_LEN,
+                                    cfg.write_timeout,
+                                )
+                                .is_err()
+                                {
+                                    let _ = caller.stream.shutdown(std::net::Shutdown::Both);
+                                }
+                            } else {
+                                let mut out = m;
+                                out.id = caller_id;
+                                out.from = Some(myid);
+                                let op_name = out.op.clone();
+                                match send_with_fd_limit(
+                                    &caller,
+                                    out,
+                                    MAX_REPLY_LEN,
+                                    fd,
+                                    cfg.write_timeout,
+                                    cfg.max_target_outq_bytes,
+                                ) {
+                                    SendOutcome::Sent => {}
+                                    SendOutcome::FdLimit => {
+                                        drop_note(&state, &peer, "fd_limit", caller_id);
+                                        if send(
+                                            &caller,
+                                            error(
+                                                caller_id,
+                                                &op_name,
+                                                "fd_limit",
+                                                "target queued fd limit exceeded",
+                                            ),
+                                            MAX_REPLY_LEN,
+                                            cfg.write_timeout,
+                                        )
+                                        .is_err()
+                                        {
+                                            let _ =
+                                                caller.stream.shutdown(std::net::Shutdown::Both);
+                                        }
+                                    }
+                                    SendOutcome::Failed => {
+                                        let _ = caller.stream.shutdown(std::net::Shutdown::Both);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                match p.waiter {
+                    Waiter::Peer { caller, caller_id } => {
+                        let mut out = m;
+                        out.id = caller_id;
+                        out.from = Some(myid);
+                        if send(&caller, out, MAX_REPLY_LEN, cfg.write_timeout).is_err() {
+                            let _ = caller.stream.shutdown(std::net::Shutdown::Both);
+                        }
+                    }
+                    Waiter::Broker(tx) => {
+                        let _ = tx.send(m);
                     }
                 }
             }
             Kind::Event => {
+                if let Some(fd) = fd {
+                    drop(fd);
+                    drop_note(&state, &peer, "non_request_fd", m.id);
+                    continue;
+                }
                 if m.from.is_some() {
                     drop_note(&state, &peer, "event_with_from", m.id);
                     continue;
@@ -835,10 +1113,37 @@ fn close_peer(peer: &Arc<Peer>, state: &Arc<State>) {
         return;
     }
     let id = peer.id.lock().unwrap().take();
-    if let Some(id) = id {
+    let instance_id = peer.instance_id.load(Ordering::SeqCst);
+    let (removed_id, notify_watchers) = {
         let mut ids = state.ids.lock().unwrap();
-        if ids.get(&id).is_some_and(|p| Arc::ptr_eq(p, peer)) {
-            ids.remove(&id);
+        let mut watchers = state.watchers.lock().unwrap();
+        let removed_id = id.filter(|id| {
+            if ids.get(id).is_some_and(|p| Arc::ptr_eq(p, peer)) {
+                ids.remove(id);
+                true
+            } else {
+                false
+            }
+        });
+        for v in watchers.values_mut() {
+            v.retain(|w| !Arc::ptr_eq(w, peer));
+        }
+        watchers.retain(|_, v| !v.is_empty());
+        let snap = removed_id
+            .as_ref()
+            .and_then(|id| watchers.get(id).cloned())
+            .unwrap_or_default();
+        (removed_id, snap)
+    };
+    if let Some(id) = removed_id {
+        if !notify_watchers.is_empty() {
+            emit_peer_state(
+                notify_watchers,
+                &id,
+                false,
+                instance_id,
+                Duration::from_secs(1),
+            );
         }
     }
     let mut pending = state.pending.lock().unwrap();
@@ -898,6 +1203,7 @@ mod tests {
                 pid: std::process::id() as i32,
             },
             id: Mutex::new(Some(DISPATCHER_ID.to_owned())),
+            instance_id: AtomicU64::new(0),
             write: Mutex::new(()),
             alive: AtomicBool::new(true),
             drop_count: AtomicU64::new(0),
@@ -908,8 +1214,10 @@ mod tests {
         let state = Arc::new(State {
             peers: Mutex::new(vec![peer.clone()]),
             ids: Mutex::new(ids),
+            watchers: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
+            next_instance: AtomicU64::new(1),
             stop: AtomicBool::new(false),
             drop_notes: Mutex::new(VecDeque::new()),
             policy: None,

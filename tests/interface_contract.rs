@@ -112,7 +112,24 @@ fn interface_broker_contract() {
     let broker_toml = include_str!("../files/albox-ipc/com.albox.system.ipc-broker.interface.toml");
     let broker_iface =
         parse_interface(broker_toml, Some(BROKER_ID)).expect("broker interface TOML must satisfy schema");
-    assert!(broker_iface.events.is_empty());
+    let peer_state = broker_iface
+        .events
+        .get("peer_state")
+        .expect("broker interface must declare peer_state");
+    assert!(!peer_state.wrapped);
+    assert_eq!(peer_state.subscribed_via, "watch_peer");
+    assert_exact_object_shape(
+        "peer_state.payload",
+        &json!({"id": "com.albox.system.demo", "present": true, "instance_id": 1}),
+        &peer_state.payload,
+    );
+    let watch_spec = &broker_iface.requests[BrokerOp::WatchPeer.as_str()];
+    let watch_errors: BTreeSet<&str> = watch_spec.errors.iter().map(String::as_str).collect();
+    let expected_watch_errors: BTreeSet<&str> =
+        ["bad_envelope", "permission_denied", "too_many_pending"]
+            .into_iter()
+            .collect();
+    assert_eq!(watch_errors, expected_watch_errors);
 
     let acl_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("files/albox-ipc/com.albox.system.ipc-broker.acl.toml");
@@ -202,7 +219,7 @@ fn interface_broker_contract() {
         "exercised errors must match declared [requests.hello].errors"
     );
 
-    // 4. Post-hello request to BROKER_ID must return unknown_op.
+    // 4. Post-hello request to BROKER_ID with hello must return unknown_op.
     send_raw(
         &root_stream,
         Message::new(Kind::Request, 4, BrokerOp::Hello.as_str(), json!({})).with_to(BROKER_ID),
@@ -210,6 +227,36 @@ fn interface_broker_contract() {
     let post_err = recv_raw(&root_stream);
     assert_eq!(post_err.kind, Kind::Error);
     assert_eq!(post_err.payload["code"].as_str(), Some("unknown_op"));
+
+    // 5. watch_peer as root for absent target and invalid payload.
+    send_raw(
+        &root_stream,
+        Message::new(
+            Kind::Request,
+            5,
+            BrokerOp::WatchPeer.as_str(),
+            json!({"id": "com.albox.system.absent"}),
+        )
+        .with_to(BROKER_ID),
+    );
+    let watch_reply = recv_raw(&root_stream);
+    assert_eq!(watch_reply.kind, Kind::Reply);
+    assert_eq!(watch_reply.from.as_deref(), Some(BROKER_ID));
+    assert_eq!(watch_reply.payload, json!({"present": false, "instance_id": 0}));
+
+    send_raw(
+        &root_stream,
+        Message::new(
+            Kind::Request,
+            6,
+            BrokerOp::WatchPeer.as_str(),
+            json!({"id": "not-valid"}),
+        )
+        .with_to(BROKER_ID),
+    );
+    let watch_bad = recv_raw(&root_stream);
+    assert_eq!(watch_bad.kind, Kind::Error);
+    assert_eq!(watch_bad.payload["code"].as_str(), Some("bad_envelope"));
 
     drop(root_stream);
     broker.shutdown();

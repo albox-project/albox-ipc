@@ -66,6 +66,13 @@ impl Policy {
                 .and_then(|a| a.events.get(op))
                 .is_some_and(|ev| ev.to.iter().any(|p| pattern_matches(p, to)))
     }
+
+    pub fn reply_fd_allowed(&self, to: &str, op: &str) -> bool {
+        self.services
+            .get(to)
+            .and_then(|s| s.iface.requests.get(op))
+            .is_some_and(|r| r.reply_fd)
+    }
 }
 
 fn pattern_matches(pattern: &str, id: &str) -> bool {

@@ -219,6 +219,18 @@ fn broker_fixture_compiles_and_dispatches() {
             assert_eq!(payload.id, "root");
             Ok(HelloReply { id: payload.id })
         }
+
+        fn watch_peer(
+            &mut self,
+            _ctx: &RequestContext<'_>,
+            payload: WatchPeerPayload,
+        ) -> Result<WatchPeerReply, ServiceError> {
+            assert_eq!(payload.id, "com.albox.system.demo");
+            Ok(WatchPeerReply {
+                present: false,
+                instance_id: 0,
+            })
+        }
     }
 
     let ok = Message::new(Kind::Request, 1, "hello", json!({ "id": "root", "extra": 1 }));
@@ -231,7 +243,7 @@ fn broker_fixture_compiles_and_dispatches() {
     assert!(matches!(parse_request(&bad), Err(ParseError::BadRequest(_))));
 
     assert_eq!(SERVICE_ID, BROKER_ID);
-    assert_eq!(IpcBrokerOp::ALL.len(), 1);
+    assert_eq!(IpcBrokerOp::ALL.len(), 2);
 }
 
 #[test]

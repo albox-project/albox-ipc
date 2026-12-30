@@ -118,11 +118,10 @@ fn identity_file_uid_and_starttime_matrix() {
     let b = Broker::start(cfg).unwrap();
     let bound = connect(&s, "com.albox.system.test", Duration::from_secs(1)).unwrap();
     drop(bound);
-    for bad_id in [
-        "com.albox.system.wronguid",
-        "com.albox.system.wrongexe",
-        "com.albox.app.nope",
-    ] {
+    let wrong_exe_bound =
+        connect(&s, "com.albox.system.wrongexe", Duration::from_secs(1)).unwrap();
+    drop(wrong_exe_bound);
+    for bad_id in ["com.albox.system.wronguid", "com.albox.app.nope"] {
         let err = match connect(&s, bad_id, Duration::from_millis(300)) {
             Err(e) => e,
             Ok(_) => panic!("invalid identity accepted: {bad_id}"),
@@ -136,25 +135,14 @@ fn identity_file_uid_and_starttime_matrix() {
 }
 
 struct FakeProc {
-    n: std::sync::atomic::AtomicUsize,
-    change: bool,
-    exe_changes: bool,
-    exe: PathBuf,
+    starttime: Option<u64>,
 }
 impl ProcView for FakeProc {
     fn exe(&self, _: i32) -> Option<PathBuf> {
-        if self.exe_changes {
-            self.n.store(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        Some(self.exe.clone())
+        panic!("verify_daemon must not read /proc/<pid>/exe");
     }
     fn starttime(&self, _: i32) -> Option<u64> {
-        let n = self.n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Some(if (self.change || self.exe_changes) && n > 0 {
-            2
-        } else {
-            1
-        })
+        self.starttime
     }
 }
 #[test]
@@ -169,35 +157,25 @@ fn starttime_recheck() {
         gid: 1,
         pid: 1,
     };
+    assert!(verify_daemon(&entry, cred, &FakeProc { starttime: Some(1) }));
+    assert!(!verify_daemon(&entry, cred, &FakeProc { starttime: None }));
     assert!(!verify_daemon(
         &entry,
-        cred,
-        &FakeProc {
-            n: 0.into(),
-            change: true,
-            exe_changes: false,
-            exe: PathBuf::from("/x")
-        }
-    ));
-    assert!(verify_daemon(
-        &entry,
-        cred,
-        &FakeProc {
-            n: 0.into(),
-            change: false,
-            exe_changes: false,
-            exe: PathBuf::from("/x")
-        }
+        albox_ipc::PeerCred {
+            uid: 2,
+            gid: 1,
+            pid: 1,
+        },
+        &FakeProc { starttime: Some(1) },
     ));
     assert!(!verify_daemon(
         &entry,
-        cred,
-        &FakeProc {
-            n: 0.into(),
-            change: false,
-            exe_changes: true,
-            exe: PathBuf::from("/x")
-        }
+        albox_ipc::PeerCred {
+            uid: 1,
+            gid: 1,
+            pid: 0,
+        },
+        &FakeProc { starttime: Some(1) },
     ));
     println!("BROKER_STARTTIME_RECHECK PASS");
 }
@@ -2044,4 +2022,656 @@ fn reconnecting_bus_rejects_stale_reply_across_restart() {
     b2.shutdown();
     let _ = fs::remove_dir_all(&d);
     println!("BROKER_STALE_REPLY_REJECTED PASS");
+}
+
+fn write_policy_for_fd_tests(base_dir: &std::path::Path, owner: u32) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let iface_dir = base_dir.join("interfaces");
+    let acl_dir = base_dir.join("acl.d");
+    fs::create_dir_all(&iface_dir).unwrap();
+    fs::create_dir_all(&acl_dir).unwrap();
+    fs::set_permissions(base_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&iface_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&acl_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let svc_iface = r#"
+schema = 1
+service = "com.albox.system.svc"
+version = 1
+
+[requests.get_fd]
+reply_fd = true
+
+[requests.no_fd]
+reply_fd = false
+"#;
+    let svc_acl = r#"
+schema = 1
+service = "com.albox.system.svc"
+
+[requests]
+get_fd = ["root", "com.albox.system.*"]
+no_fd = ["root", "com.albox.system.*"]
+"#;
+    let _ = owner;
+    let iface_path = iface_dir.join("com.albox.system.svc.toml");
+    let acl_path = acl_dir.join("com.albox.system.svc.toml");
+    fs::write(&iface_path, svc_iface).unwrap();
+    fs::write(&acl_path, svc_acl).unwrap();
+    fs::set_permissions(&iface_path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&acl_path, fs::Permissions::from_mode(0o644)).unwrap();
+    (iface_dir, acl_dir)
+}
+
+fn assert_peer_eof(stream: &mut UnixStream) {
+    use std::io::Read;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut buf = [0u8; 1];
+    assert_eq!(stream.read(&mut buf).unwrap(), 0, "expected fd EOF");
+}
+
+#[test]
+fn reply_fd_forwarded_and_closed_on_error_paths() {
+    use albox_ipc::{recv_message, MAX_REPLY_LEN};
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+    let (s, d) = base("reply-fd");
+    let _ = fs::remove_file(&s);
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let exe = std::env::current_exe().unwrap();
+    identity_file(&d, "com.albox.system.svc", &exe, uid);
+    identity_file(&d, "com.albox.system.client", &exe, uid);
+    let (iface_dir, acl_dir) = write_policy_for_fd_tests(&d, uid);
+
+    let mut cfg = BrokerConfig::new(&s, &d);
+    cfg.root_uid = uid;
+    cfg.trusted_owner = uid;
+    cfg.interface_dir = Some(iface_dir);
+    cfg.acl_dir = Some(acl_dir);
+    let b = Broker::start(cfg).unwrap();
+
+    let mut svc = connect(&s, "com.albox.system.svc", Duration::from_secs(1)).unwrap();
+    let mut cli = connect(&s, "com.albox.system.client", Duration::from_secs(1)).unwrap();
+
+    // 1. Policy on, reply_fd = true -> forwarded working fd.
+    let srv = std::thread::spawn(move || {
+        let req = svc.recv(Duration::from_secs(1)).unwrap();
+        let (a, mut b_end) = UnixStream::pair().unwrap();
+        svc.reply_with_fd(&req, json!({"ok": true}), Some(a.as_fd()))
+            .unwrap();
+        drop(a);
+        b_end.write_all(b"hi").unwrap();
+        drop(b_end);
+
+        // 2. Policy on, reply_fd = false -> error reply, fd closed.
+        let req2 = svc.recv(Duration::from_secs(1)).unwrap();
+        let (fd2_a, mut fd2_b) = UnixStream::pair().unwrap();
+        svc.reply_with_fd(&req2, json!({"ok": true}), Some(fd2_a.as_fd()))
+            .unwrap();
+        drop(fd2_a);
+        assert_peer_eof(&mut fd2_b);
+    });
+    let got = cli
+        .request_with_fd(
+            "com.albox.system.svc",
+            "get_fd",
+            json!({}),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    let mut fd_stream = UnixStream::from(got.fd.expect("expected forwarded fd"));
+    let mut buf = [0u8; 2];
+    fd_stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hi");
+    assert_peer_eof(&mut fd_stream);
+
+    let err2 = cli
+        .request_with_fd(
+            "com.albox.system.svc",
+            "no_fd",
+            json!({}),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(matches!(err2, Error::Remote { ref code, .. } if code == "fd_not_allowed"));
+    assert_eq!(b.pending_len(), 0);
+    srv.join().unwrap();
+
+    // 3. Raw svc sends matched Kind::Error with fd for get_fd (reply_fd=true) and no_fd (reply_fd=false).
+    let raw_svc = UnixStream::connect(&s).unwrap();
+    send_message(
+        &raw_svc,
+        Message::new(Kind::Request, 1, "hello", json!({"id": "com.albox.system.svc"}))
+            .with_to(albox_ipc::broker::BROKER_ID),
+        MAX_REQUEST_LEN,
+        None,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    let _ = recv_message(&raw_svc, MAX_REPLY_LEN, Deadline::after(Duration::from_secs(1))).unwrap();
+
+    for op_name in ["get_fd", "no_fd"] {
+        let raw_svc_c = raw_svc.try_clone().unwrap();
+        let op_owned = op_name.to_owned();
+        let srv_err = std::thread::spawn(move || {
+            let req = recv_message(&raw_svc_c, MAX_REPLY_LEN, Deadline::after(Duration::from_secs(1)))
+                .unwrap()
+                .message;
+            let (fd_a, mut fd_b) = UnixStream::pair().unwrap();
+            let mut err_msg = Message::new(
+                Kind::Error,
+                req.id,
+                &op_owned,
+                json!({"code": "boom", "message": "x"}),
+            );
+            err_msg.fd = true;
+            send_message(
+                &raw_svc_c,
+                err_msg,
+                MAX_REPLY_LEN,
+                Some(fd_a.as_fd()),
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap();
+            drop(fd_a);
+            assert_peer_eof(&mut fd_b);
+        });
+        let err_r = cli
+            .request_with_fd(
+                "com.albox.system.svc",
+                op_name,
+                json!({}),
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_r, Error::Remote { ref code, .. } if code == "fd_not_allowed"),
+            "expected fd_not_allowed on {op_name}, got {err_r:?}"
+        );
+        assert_eq!(b.pending_len(), 0);
+        srv_err.join().unwrap();
+    }
+    drop(raw_svc);
+
+    // 4. Unmatched reply with fd + Kind::Request with fd + Kind::Event with fd via raw root stream.
+    let raw = UnixStream::connect(&s).unwrap();
+    send_message(
+        &raw,
+        Message::new(Kind::Request, 1, "hello", json!({"id": "root"}))
+            .with_to(albox_ipc::broker::BROKER_ID),
+        MAX_REQUEST_LEN,
+        None,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    let _ = recv_message(&raw, MAX_REPLY_LEN, Deadline::after(Duration::from_secs(1))).unwrap();
+
+    let (ev_a, mut ev_b) = UnixStream::pair().unwrap();
+    let mut ev = Message::new(Kind::Event, 777, "ev", json!({})).with_to("com.albox.system.client");
+    ev.fd = true;
+    send_message(
+        &raw,
+        ev,
+        MAX_REPLY_LEN,
+        Some(ev_a.as_fd()),
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    drop(ev_a);
+    assert_peer_eof(&mut ev_b);
+
+    let (unm_a, mut unm_b) = UnixStream::pair().unwrap();
+    let mut unm = Message::new(Kind::Reply, 9999, "get_fd", json!({}));
+    unm.fd = true;
+    send_message(
+        &raw,
+        unm,
+        MAX_REPLY_LEN,
+        Some(unm_a.as_fd()),
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    drop(unm_a);
+    assert_peer_eof(&mut unm_b);
+
+    let (rq_a, mut rq_b) = UnixStream::pair().unwrap();
+    let mut rq =
+        Message::new(Kind::Request, 42, "get_fd", json!({})).with_to("com.albox.system.svc");
+    rq.fd = true;
+    send_message(
+        &raw,
+        rq,
+        MAX_REQUEST_LEN,
+        Some(rq_a.as_fd()),
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    drop(rq_a);
+    let rq_err = recv_message(&raw, MAX_REPLY_LEN, Deadline::after(Duration::from_secs(1)))
+        .unwrap()
+        .message;
+    assert_eq!(rq_err.kind, Kind::Error);
+    assert_eq!(rq_err.payload["code"].as_str(), Some("fd_not_allowed"));
+    assert_peer_eof(&mut rq_b);
+    let notes = b.drop_notes();
+    assert!(
+        notes.iter().any(|n| n.contains("drop request_fd")),
+        "expected request_fd drop note, got {notes:?}"
+    );
+    assert!(
+        notes.iter().any(|n| n.contains("drop non_request_fd from=root id=777")),
+        "expected event non_request_fd drop note for id=777, got {notes:?}"
+    );
+
+    drop(cli);
+    drop(raw);
+    b.shutdown();
+
+    // 5. Policy off refuses matched reply fd.
+    let mut cfg_off = BrokerConfig::new(&s, &d);
+    cfg_off.root_uid = uid;
+    cfg_off.trusted_owner = uid;
+    let b_off = Broker::start(cfg_off).unwrap();
+    let mut svc = connect(&s, "com.albox.system.svc", Duration::from_secs(1)).unwrap();
+    let mut cli = connect(&s, "com.albox.system.client", Duration::from_secs(1)).unwrap();
+    let srv_off = std::thread::spawn(move || {
+        let req = svc.recv(Duration::from_secs(1)).unwrap();
+        let (a, mut b_end) = UnixStream::pair().unwrap();
+        svc.reply_with_fd(&req, json!({}), Some(a.as_fd())).unwrap();
+        drop(a);
+        assert_peer_eof(&mut b_end);
+    });
+    let err_off = cli
+        .request_with_fd(
+            "com.albox.system.svc",
+            "get_fd",
+            json!({}),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(matches!(err_off, Error::Remote { ref code, .. } if code == "fd_not_allowed"));
+    assert_eq!(b_off.pending_len(), 0);
+    srv_off.join().unwrap();
+    drop(cli);
+    b_off.shutdown();
+
+    let _ = fs::remove_dir_all(&d);
+    println!("BROKER_REPLY_FD_PATHS PASS");
+}
+
+#[test]
+fn reply_fd_siocoutq_limit_and_busy_receiver() {
+    use albox_ipc::{recv_message, MAX_REPLY_LEN};
+    use std::os::fd::AsFd;
+    let (s, d) = base("reply-fd-limit");
+    let _ = fs::remove_file(&s);
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let exe = std::env::current_exe().unwrap();
+    identity_file(&d, "com.albox.system.svc", &exe, uid);
+    identity_file(&d, "com.albox.system.client", &exe, uid);
+    let (iface_dir, acl_dir) = write_policy_for_fd_tests(&d, uid);
+
+    let mut cfg = BrokerConfig::new(&s, &d);
+    cfg.root_uid = uid;
+    cfg.trusted_owner = uid;
+    cfg.interface_dir = Some(iface_dir);
+    cfg.acl_dir = Some(acl_dir);
+    let b = Broker::start(cfg).unwrap();
+
+    // Busy-reading receiver succeeds on 20 consecutive reply_fd = true replies.
+    let mut svc = connect(&s, "com.albox.system.svc", Duration::from_secs(1)).unwrap();
+    let mut cli = connect(&s, "com.albox.system.client", Duration::from_secs(1)).unwrap();
+    let srv = std::thread::spawn(move || {
+        for _ in 0..20 {
+            let req = svc.recv(Duration::from_secs(1)).unwrap();
+            let (a, _b) = UnixStream::pair().unwrap();
+            svc.reply_with_fd(&req, json!({}), Some(a.as_fd())).unwrap();
+        }
+        svc
+    });
+    for _ in 0..20 {
+        let got = cli
+            .request_with_fd(
+                "com.albox.system.svc",
+                "get_fd",
+                json!({}),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        assert!(got.fd.is_some());
+    }
+    let mut svc = srv.join().unwrap();
+    drop(cli);
+
+    // Non-reading caller with pipelined big replies triggers TIOCOUTQ fd_limit.
+    let raw = UnixStream::connect(&s).unwrap();
+    send_message(
+        &raw,
+        Message::new(Kind::Request, 1, "hello", json!({"id": "com.albox.system.client"}))
+            .with_to(albox_ipc::broker::BROKER_ID),
+        MAX_REQUEST_LEN,
+        None,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    let _ = recv_message(&raw, MAX_REPLY_LEN, Deadline::after(Duration::from_secs(1))).unwrap();
+
+    for i in 10..30u64 {
+        send_message(
+            &raw,
+            Message::new(Kind::Request, i, "get_fd", json!({})).with_to("com.albox.system.svc"),
+            MAX_REQUEST_LEN,
+            None,
+            Deadline::after(Duration::from_secs(1)),
+        )
+        .unwrap();
+    }
+    let big = "x".repeat(2048);
+    let mut saw_eof = false;
+    for _ in 10..30u64 {
+        let req = svc.recv(Duration::from_secs(1)).unwrap();
+        let (a, mut b_end) = UnixStream::pair().unwrap();
+        svc.reply_with_fd(&req, json!({"pad": big}), Some(a.as_fd()))
+            .unwrap();
+        drop(a);
+        b_end
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut buf = [0u8; 1];
+        if matches!(std::io::Read::read(&mut b_end, &mut buf), Ok(0)) {
+            saw_eof = true;
+        }
+    }
+    assert!(saw_eof, "expected at least one fd closed by TIOCOUTQ");
+    let mut saw_fd_limit = false;
+    for _ in 10..30u64 {
+        let r = recv_message(&raw, MAX_REPLY_LEN, Deadline::after(Duration::from_secs(1)))
+            .unwrap()
+            .message;
+        if r.kind == Kind::Error && r.payload["code"].as_str() == Some("fd_limit") {
+            saw_fd_limit = true;
+        }
+    }
+    assert!(saw_fd_limit, "expected fd_limit error reply");
+    assert!(
+        b.drop_notes().iter().any(|n| n.contains("drop fd_limit")),
+        "expected fd_limit drop note"
+    );
+    drop(svc);
+    drop(raw);
+    b.shutdown();
+    let _ = fs::remove_dir_all(&d);
+    println!("BROKER_REPLY_FD_LIMIT PASS");
+}
+
+#[test]
+fn watch_peer_and_peer_state_lifecycle_and_cleanup() {
+    let (s, d) = base("watch-peer");
+    let _ = fs::remove_file(&s);
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let exe = std::env::current_exe().unwrap();
+    identity_file(&d, "com.albox.system.watcher", &exe, uid);
+    identity_file(&d, "com.albox.system.target", &exe, uid);
+
+    let mut cfg = BrokerConfig::new(&s, &d);
+    cfg.root_uid = uid;
+    cfg.trusted_owner = uid;
+    let b = Broker::start(cfg).unwrap();
+
+    let mut watcher = connect(&s, "com.albox.system.watcher", Duration::from_secs(1)).unwrap();
+
+    // Absent target -> { present: false, instance_id: 0 }.
+    let r = watcher
+        .request(
+            albox_ipc::broker::BROKER_ID,
+            "watch_peer",
+            json!({"id": "com.albox.system.target"}),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(r.payload, json!({"present": false, "instance_id": 0}));
+
+    // Target binds -> peer_state { id, present: true, instance_id: i1 }.
+    let target1 = connect(&s, "com.albox.system.target", Duration::from_secs(1)).unwrap();
+    let ev1 = watcher.recv(Duration::from_secs(1)).unwrap();
+    assert_eq!(ev1.kind, Kind::Event);
+    assert_eq!(ev1.op, "peer_state");
+    assert_eq!(ev1.from.as_deref(), Some(albox_ipc::broker::BROKER_ID));
+    let i1 = ev1.payload["instance_id"].as_u64().unwrap();
+    assert!(i1 >= 1);
+    assert_eq!(ev1.payload["present"], json!(true));
+    assert_eq!(ev1.payload["id"], json!("com.albox.system.target"));
+
+    // Duplicate watch_peer is idempotent.
+    let dup = watcher
+        .request(
+            albox_ipc::broker::BROKER_ID,
+            "watch_peer",
+            json!({"id": "com.albox.system.target"}),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(dup.payload, json!({"present": true, "instance_id": i1}));
+
+    // Target disconnects -> peer_state { id, present: false, instance_id: i1 }.
+    drop(target1);
+    let ev2 = watcher.recv(Duration::from_secs(1)).unwrap();
+    assert_eq!(ev2.op, "peer_state");
+    assert_eq!(
+        ev2.payload,
+        json!({"id": "com.albox.system.target", "present": false, "instance_id": i1})
+    );
+
+    // Target rebinds -> instance_id strictly increases.
+    let target2 = connect(&s, "com.albox.system.target", Duration::from_secs(1)).unwrap();
+    let ev3 = watcher.recv(Duration::from_secs(1)).unwrap();
+    let i2 = ev3.payload["instance_id"].as_u64().unwrap();
+    assert!(i2 > i1);
+    assert_eq!(ev3.payload["present"], json!(true));
+    drop(target2);
+    let _ = watcher.recv(Duration::from_secs(1)).unwrap();
+
+    // Cap: 64 distinct watched ids succeed; re-watch succeeds; 65th fails with too_many_pending.
+    for i in 1..64 {
+        let id = format!("com.albox.system.peer-{i}");
+        watcher
+            .request(
+                albox_ipc::broker::BROKER_ID,
+                "watch_peer",
+                json!({"id": id}),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+    }
+    assert_eq!(b.watcher_count(), 64);
+    watcher
+        .request(
+            albox_ipc::broker::BROKER_ID,
+            "watch_peer",
+            json!({"id": "com.albox.system.target"}),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    let over = watcher
+        .request(
+            albox_ipc::broker::BROKER_ID,
+            "watch_peer",
+            json!({"id": "com.albox.system.peer-64"}),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(matches!(over, Error::Remote { ref code, .. } if code == "too_many_pending"));
+
+    // Invalid id returns bad_envelope.
+    let bad = watcher
+        .request(
+            albox_ipc::broker::BROKER_ID,
+            "watch_peer",
+            json!({"id": "bad"}),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(matches!(bad, Error::Remote { ref code, .. } if code == "bad_envelope"));
+
+    // Watcher disconnect cleans up watchers.
+    drop(watcher);
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while b.watcher_count() != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(b.watcher_count(), 0);
+
+    // Pre-hello watch_peer closes the peer.
+    let pre = UnixStream::connect(&s).unwrap();
+    send_message(
+        &pre,
+        Message::new(
+            Kind::Request,
+            1,
+            "watch_peer",
+            json!({"id": "com.albox.system.target"}),
+        )
+        .with_to(albox_ipc::broker::BROKER_ID),
+        MAX_REQUEST_LEN,
+        None,
+        Deadline::after(Duration::from_secs(1)),
+    )
+    .unwrap();
+    pre.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut pre_buf = [0u8; 1];
+    assert_eq!(
+        std::io::Read::read(&mut (&pre), &mut pre_buf).unwrap(),
+        0,
+        "pre-hello watch_peer must close peer"
+    );
+
+    // App caller sending watch_peer gets permission_denied.
+    identity_file(&d, "com.albox.system.dispatcher", &exe, uid);
+    b.shutdown();
+    let mut cfg_app = BrokerConfig::new(&s, &d);
+    cfg_app.root_uid = uid;
+    cfg_app.trusted_owner = uid;
+    let b_app = Broker::start(cfg_app).unwrap();
+    let mut disp = connect(&s, "com.albox.system.dispatcher", Duration::from_secs(1)).unwrap();
+    let disp_th = std::thread::spawn(move || {
+        let req = disp.recv(Duration::from_secs(1)).unwrap();
+        let pid = req.payload["pid"].as_i64().unwrap() as i32;
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let st: u64 = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        disp.reply(&req, json!({"app_id": "com.albox.app.demo", "start_time": st}))
+            .unwrap();
+        // Second app hello: reply with an attached fd -> broker drops fd and refuses hello.
+        let req2 = disp.recv(Duration::from_secs(1)).unwrap();
+        let (fd_a, mut fd_b) = UnixStream::pair().unwrap();
+        disp.reply_with_fd(
+            &req2,
+            json!({"app_id": "com.albox.app.demo", "start_time": st}),
+            Some(std::os::fd::AsFd::as_fd(&fd_a)),
+        )
+        .unwrap();
+        drop(fd_a);
+        assert_peer_eof(&mut fd_b);
+    });
+    let mut app = connect(&s, "com.albox.app.demo", Duration::from_secs(1)).unwrap();
+    let app_err = app
+        .request(
+            albox_ipc::broker::BROKER_ID,
+            "watch_peer",
+            json!({"id": "com.albox.system.target"}),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(matches!(app_err, Error::Remote { ref code, .. } if code == "permission_denied"));
+    drop(app);
+    let app_fd_err = match connect(&s, "com.albox.app.demo", Duration::from_secs(1)) {
+        Err(e) => e,
+        Ok(_) => panic!("expected identity_refused when dispatcher replies with fd"),
+    };
+    assert!(matches!(app_fd_err, Error::Remote { ref code, .. } if code == "identity_refused"));
+    disp_th.join().unwrap();
+    b_app.shutdown();
+    let _ = fs::remove_dir_all(&d);
+    println!("BROKER_WATCH_PEER PASS");
+}
+
+#[test]
+fn reply_fd_dead_caller_closes_only_caller() {
+    use albox_ipc::{recv_message, MAX_REPLY_LEN};
+    use std::os::fd::AsFd;
+    let (s, d) = base("reply-fd-dead-caller");
+    let _ = fs::remove_file(&s);
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let exe = std::env::current_exe().unwrap();
+    for id in [
+        "com.albox.system.svc",
+        "com.albox.system.client",
+        "com.albox.system.watcher",
+    ] {
+        identity_file(&d, id, &exe, uid);
+    }
+    let (i, a) = write_policy_for_fd_tests(&d, uid);
+    let mut cfg = BrokerConfig::new(&s, &d);
+    cfg.root_uid = uid;
+    cfg.trusted_owner = uid;
+    cfg.interface_dir = Some(i);
+    cfg.acl_dir = Some(a);
+    let b = Broker::start(cfg).unwrap();
+    let t = Duration::from_secs(1);
+    let mut svc = connect(&s, "com.albox.system.svc", t).unwrap();
+    let mut w = connect(&s, "com.albox.system.watcher", t).unwrap();
+    let raw = UnixStream::connect(&s).unwrap();
+    send_message(
+        &raw,
+        Message::new(Kind::Request, 1, "hello", json!({"id": "com.albox.system.client"}))
+            .with_to(albox_ipc::broker::BROKER_ID),
+        MAX_REQUEST_LEN,
+        None,
+        Deadline::after(t),
+    )
+    .unwrap();
+    recv_message(&raw, MAX_REPLY_LEN, Deadline::after(t)).unwrap();
+    w.request(
+        albox_ipc::broker::BROKER_ID,
+        "watch_peer",
+        json!({"id": "com.albox.system.client"}),
+        t,
+    )
+    .unwrap();
+    send_message(
+        &raw,
+        Message::new(Kind::Request, 2, "get_fd", json!({})).with_to("com.albox.system.svc"),
+        MAX_REQUEST_LEN,
+        None,
+        Deadline::after(t),
+    )
+    .unwrap();
+    let req = svc.recv(t).unwrap();
+    raw.shutdown(std::net::Shutdown::Read).unwrap();
+    let (x, mut y) = UnixStream::pair().unwrap();
+    svc.reply_with_fd(&req, json!({}), Some(x.as_fd())).unwrap();
+    drop(x);
+    assert_peer_eof(&mut y);
+    let ev = w.recv(t).expect("caller must be closed");
+    assert_eq!(ev.payload["present"], json!(false));
+    b.shutdown();
+    let _ = fs::remove_dir_all(&d);
+    println!("BROKER_REPLY_FD_DEAD_CALLER PASS");
 }

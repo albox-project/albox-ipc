@@ -19,11 +19,11 @@ Bus terminology is used throughout: `Kind::Request`, `Kind::Reply`, `Kind::Error
   - `/usr/share/albox-ipc/interfaces/<service-id>.toml`
   - `/etc/albox-ipc-broker/acl.d/<service-id>.toml`
   - Ownership and mode: `root:root`, files `0644`, parent directories `0755`.
-- These files are separate from `/etc/albox-ipc-broker/identity.d/*.toml` (`{ id, exe, uid }`, parsed with `deny_unknown_fields`) and `/etc/albox-preference/*.toml`.
+- These files are separate from `/etc/albox-ipc-broker/identity.d/*.toml` (`{ id, exe, uid }`, parsed with `deny_unknown_fields`; `exe` is build-time metadata not read by `verify_daemon`) and `/etc/albox-preference/*.toml`.
 
 ### In-scope v1 bus services
 
-- `com.albox.system.ipc-broker` — interface file only, no ACL file ([`files/albox-ipc/com.albox.system.ipc-broker.interface.toml`](../files/albox-ipc/com.albox.system.ipc-broker.interface.toml)).
+- `com.albox.system.ipc-broker` — interface file only, no ACL file ([`files/albox-ipc/com.albox.system.ipc-broker.interface.toml`](../files/albox-ipc/com.albox.system.ipc-broker.interface.toml)); declares `hello`, `watch_peer`, and `peer_state`.
 - `com.albox.system.registry` — interface and ACL files.
 - `com.albox.system.dispatcher` — interface and ACL files.
 
@@ -56,7 +56,8 @@ Interface files are TOML 1.0 documents parsed with `#[serde(deny_unknown_fields)
 | `summary` | `string` | no | Short description of the request. |
 | `auth_note` | `string` | no | Documents dynamic service-side checks only; never enforces policy. |
 | `strict_request` | `bool` | no | Default `false`. Set `true` when the service rejects unknown request payload fields; `false` when it ignores them. Affects compatibility rules below. |
-| `errors` | `string[]` | no | Default `[]`. Service-specific error codes, each matching `[a-z][a-z0-9_]*` with no consecutive underscores `__`. Broker-level errors (`identity_refused`, `id_in_use`, `bad_envelope`, `target_unavailable`, `fd_not_allowed`, `too_large`, `too_many_pending`, `unknown_op`, `permission_denied`) are defined once in `docs/protocol.md`. |
+| `reply_fd` | `bool` | no | Default `false`. Set `true` when a matched `Kind::Reply` may carry one `SCM_RIGHTS` fd (when broker policy is enabled). Generated `<Service>Client` methods call `BusClient::request(...)` and therefore return `FdMismatch` on `reply_fd = true` ops; callers must use `request_with_fd` / `reply_with_fd` directly. |
+| `errors` | `string[]` | no | Default `[]`. Service-specific error codes, each matching `[a-z][a-z0-9_]*` with no consecutive underscores `__`. Broker-level errors (`identity_refused`, `id_in_use`, `bad_envelope`, `target_unavailable`, `fd_not_allowed`, `fd_limit`, `too_large`, `too_many_pending`, `unknown_op`, `permission_denied`) are defined once in `docs/protocol.md`. |
 | `payload` | table | no | Map of field name to field descriptor (default empty). |
 | `reply` | table | no | Map of field name to field descriptor (default empty). |
 
